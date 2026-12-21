@@ -1,0 +1,23 @@
+-- Torch: PyTorch for Idyll. The package's surface, gathered from `Core`,
+-- where it is written and documented:
+--
+--   use Torch as T
+--
+-- A dtype is written through the package, `T.Float32`, `T.UInt8`, `T.Bool`:
+-- five of the seven share their names with the prelude's number types and
+-- `Bool`, which the bare names stay.
+
+@pub
+use Core
+
+@pub
+use Core.Dtype.*
+
+@pub
+use Core.Device.*
+
+@pub
+use Core.Interpolation.*
+
+@pub
+use Core.Padding.*

@@ -1,0 +1,971 @@
+-- The package's tests.
+-- Run from the repository root, after `shim/build.sh`:
+--
+--   idyll test
+
+use Core
+use Core.Device.*
+use Core.Interpolation.*
+use Core.Padding.*
+use Std.Ffi as Ffi
+use Std.Ffi (Ptr, Library)
+use Std.Exn (Exn, throw, toResult)
+use Std.Collections.List as L
+use Std.String as S
+use Std.Test (assertEq, assertTrue)
+
+-- Run `body` against the shim in a scope, so a test leaves no tensor behind.
+torch : {a : Type} -> ((u : ()) -> a ! Torch) -> Result String a ! Process
+torch body = toResult (\() -> run (\() -> scope body))
+
+-- `path`, a path from the repository's root, where the tests are run: Idyll
+-- runs a program in a directory of its own, and `PWD` is still where it was
+-- started.
+atRoot : String -> String ! Process
+atRoot path =
+  case getEnv "PWD" of
+    Just root -> "${root}/${path}"
+    Nothing -> path
+
+near : Float -> Float -> Bool
+near a b = a - b < 0.0001 and b - a < 0.0001
+
+-- Whether `r` is an `Err` saying `needle`.
+errSays : {a : Type} -> String -> Result String a -> Bool
+errSays needle (Err why) = S.contains needle why
+errSays needle (Ok x) = False
+
+isErr : {a : Type} -> Result String a -> Bool
+isErr (Err why) = True
+isErr (Ok x) = False
+
+-- The message of an `Err`, or "no error".
+said : {a : Type} -> Result String a -> String
+said (Err why) = why
+said (Ok x) = "no error"
+
+-- A list literal at its type, said: a literal is read at the type wanted,
+-- and many of them in one expression, each waiting for the others to say
+-- what it is, take the checker minutes.
+li : List Int -> List Int
+li xs = xs
+
+lf : List Float -> List Float
+lf xs = xs
+
+lb : List Bool -> List Bool
+lb xs = xs
+
+ls : List String -> List String
+ls xs = xs
+
+bools : Tensor -> List Bool ! Torch
+bools t = L.map (\(n : Int) -> n != 0) (toInts t)
+
+byteInts : Array UInt8 -> List Int
+byteInts bytes = L.map (\(b : UInt8) -> toInt b) (arrayToList bytes)
+
+@test
+codesRoundTrip : () -> () ! Test
+codesRoundTrip () =
+  let
+    u = assertEq (dtypeOfCode (dtypeCode Dtype.Int64)) (Just Dtype.Int64) "dtype"
+  in let
+    v =
+      assertEq (dtypeOfCode (dtypeCode Dtype.Float16)) (Just Dtype.Float16) "a dtype added after Bool"
+  in let
+    w = assertEq (deviceOfCode (deviceCode Mps)) (Just Mps) "device"
+  in assertEq (dtypeOfCode 9) Nothing "an unknown code is no dtype"
+
+@test
+tensorsAreMadeAndReadBack : () -> () ! {Test, Process}
+tensorsAreMadeAndReadBack () =
+  assertEq
+    (torch (\() ->
+      let
+        a = fromFloats #[2, 3] #[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+      in (shape a, numel a, dtype a, device a, toFloats a, toFloats (full #[
+        2
+      ] 2.5), toInts (arange 0 4))))
+    (Ok (li #[2, 3], 6, Dtype.Float32, Cpu, lf #[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], lf #[
+      2.5,
+      2.5
+    ], li #[0, 1, 2, 3]))
+    "what went in comes out"
+
+@test
+arithmeticBroadcastsAndMultiplies : () -> () ! {Test, Process}
+arithmeticBroadcastsAndMultiplies () =
+  assertEq
+    (torch (\() ->
+      let
+        a = fromFloats #[2, 3] #[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+      in let
+        product = matmul a (transpose 0 1 a)
+      in (item (sum (add a (ones #[
+        3
+      ]))), shape product, toFloats product, toFloats (mulScalar 2.0 (neg (scalar 1.5))))))
+    (Ok (27.0, li #[2, 2], lf #[14.0, 32.0, 32.0, 77.0], lf #[0.0 - 3.0]))
+    "sum, matmul and scalars"
+
+@test
+aRejectedCallRaisesAndTheNextOneWorks : () -> () ! {Test, Process}
+aRejectedCallRaisesAndTheNextOneWorks () =
+  assertEq
+    (torch (\() ->
+      let
+        a = ones #[2, 3]
+      in let
+        why = said (toResult (\() -> matmul a a))
+      in (S.contains "shapes cannot be multiplied" why, S.contains "frame #" why, item (sum a))))
+    (Ok (True, False, 6.0))
+    "libtorch's message, without its backtrace"
+
+@test
+aMissingLibraryIsAnErr : () -> () ! {Test, Process}
+aMissingLibraryIsAnErr () =
+  assertTrue
+    (errSays "build.sh" (toResult (\() ->
+      withLibrary "/no/such/libidyll_torch.dylib" (\() -> item (scalar 1.0)))))
+    "and says how to build it"
+
+gradOrNone : Tensor -> List Float ! Torch
+gradOrNone x =
+  case grad x of
+    Just g -> toFloats g
+    Nothing -> Nil
+
+hasNoGrad : Tensor -> Bool ! Torch
+hasNoGrad x =
+  case grad x of
+    Nothing -> True
+    Just g -> False
+
+@test
+gradientsFlowBack : () -> () ! {Test, Process}
+gradientsFlowBack () =
+  assertEq
+    (torch (\() ->
+      let
+        x = requireGrad (fromFloats #[3] #[1.0, 2.0, 3.0])
+      in let
+        before = hasNoGrad x
+      in let
+        u = backward (sum (mul x x))
+      in let
+        after = gradOrNone x
+      in let
+        detached = noGrad (\() -> requiresGrad (mul x x))
+      in (requiresGrad x, before, after, detached, requiresGrad (mul x x))))
+    (Ok (True, True, lf #[2.0, 4.0, 6.0], False, True))
+    "d/dx sum(x^2) = 2x, and noGrad records nothing"
+
+-- `steps` steps of fitting `linear w b x` to `y`.
+fit : Optimizer -> Tensor -> Tensor -> Tensor -> Tensor -> Int -> () ! Torch
+fit opt w b x y steps =
+  if steps <= 0
+    then ()
+    else let
+      u =
+        scope (\() ->
+          let
+            loss = mseLoss (linear w (Just b) x) y
+          in let v = zeroGrads opt in let z = backward loss in step opt)
+    in fit opt w b x y (steps - 1)
+
+lineXs : List Float
+lineXs = #[0.0 - 1.0, 0.0 - 0.75, 0.0 - 0.5, 0.0 - 0.25, 0.0, 0.25, 0.5, 0.75]
+
+-- Fit y = 2x + 1 from eight points; answers the learned (weight, bias) and how
+-- many tensors the training loop left in the scope beyond the four it started with.
+fitLine : (List Tensor -> Optimizer ! Torch) -> Int -> Result String (Bool, Bool, Int) ! Process
+fitLine makeOptimizer steps =
+  torch (\() ->
+    let
+      x = fromFloats #[8, 1] lineXs
+    in let
+      y = fromFloats #[8, 1] (L.map (\(v : Float) -> 2.0 * v + 1.0) lineXs)
+    in let
+      w = requireGrad (zeros #[1, 1])
+    in let
+      b = requireGrad (zeros #[1])
+    in let
+      live = scopeSize ()
+    in let
+      opt = makeOptimizer #[w, b]
+    in let
+      u = fit opt w b x y steps
+    in let v = freeOptimizer opt in (near (item w) 2.0, near (item b) 1.0, scopeSize () - live))
+
+@test
+sgdFitsALine : () -> () ! {Test, Process}
+sgdFitsALine () =
+  assertEq (fitLine (\(params : List Tensor) ->
+    sgd 0.3 params) 200) (Ok (True, True, 0)) "w = 2, b = 1, nothing leaked"
+
+@test
+adamwFitsALine : () -> () ! {Test, Process}
+adamwFitsALine () =
+  assertEq (fitLine (\(params : List Tensor) ->
+    adamw 0.05 0.0 params) 600) (Ok (True, True, 0)) "w = 2, b = 1, nothing leaked"
+
+@test
+lossesAndLookups : () -> () ! {Test, Process}
+lossesAndLookups () =
+  assertEq
+    (torch (\() ->
+      let
+        target = fromInts #[2] #[1, 3]
+      in let
+        table = cast Dtype.Float32 (reshape #[4, 3] (arange 0 12))
+      in (
+        near (item (crossEntropy (zeros #[2, 4]) target)) 1.3862944,
+        toFloats (embedding table target),
+        toInts (argmax 1 table),
+        toFloats (sumDim 0 (softmax 1 (zeros #[2, 2]))),
+        shape (cat 0 #[table, table]),
+        shape (stack 0 #[table, table])
+        )))
+    (Ok (True, lf #[3.0, 4.0, 5.0, 9.0, 10.0, 11.0], li #[2, 2, 2, 2], lf #[1.0, 1.0], li #[
+      8,
+      3
+    ], li #[2, 4, 3]))
+    "ln 4, rows 1 and 3, the last column"
+
+@test
+aScopeFreesWhatItMadeAndKeepsWhatItIsTold : () -> () ! {Test, Process}
+aScopeFreesWhatItMadeAndKeepsWhatItIsTold () =
+  assertEq
+    (torch (\() ->
+      let
+        kept = scope (\() -> let a = ones #[2] in let u = add a a in keep (add a a))
+      in let
+        survivors = scopeSize ()
+      in let
+        value = toFloats kept
+      in let
+        raised = toResult (\() -> scope (\() -> matmul (ones #[2, 3]) (ones #[2, 3])))
+      in let
+        afterRaise = scopeSize ()
+      in let v = free kept in (survivors, value, isErr raised, afterRaise, scopeSize ())))
+    (Ok (1, lf #[2.0, 2.0], True, 1, 0))
+    "one survivor, a raise still frees, and free takes it out of its scope"
+
+@test
+aTensorPrintsAsPyTorchPrintsIt : () -> () ! {Test, Process}
+aTensorPrintsAsPyTorchPrintsIt () =
+  assertTrue
+    (case torch (\() -> toString (fromFloats #[2] #[1.0, 6.0])) of
+      Ok text -> S.contains "6" text and S.contains "CPUFloatType" text
+      Err why -> False)
+    "its values and type"
+
+onTheGpu : () -> (Bool, Float, List Float) ! Torch
+onTheGpu () =
+  if mpsAvailable ()
+    then let
+      a = to Mps (fromFloats #[2, 2] #[1.0, 2.0, 3.0, 4.0])
+    in (device a == Mps, item (sum (add a a)), toFloats (add a a))
+    else (True, 20.0, #[2.0, 4.0, 6.0, 8.0])
+
+@test
+theGpuComputesWhereThereIsOne : () -> () ! {Test, Process}
+theGpuComputesWhereThereIsOne () =
+  assertEq (torch onTheGpu) (Ok (True, 20.0, lf #[2.0, 4.0, 6.0, 8.0])) "on MPS, or skipped"
+
+@test
+attentionAveragesWhatItMaySee : () -> () ! {Test, Process}
+attentionAveragesWhatItMaySee () =
+  assertEq
+    (torch (\() ->
+      let
+        q = zeros #[1, 3, 2]
+      in let
+        v = fromFloats #[1, 3, 1] #[3.0, 6.0, 9.0]
+      in (toFloats (attention True q q v), toFloats (attention False q q v), toFloats (cos (zeros #[
+        2
+      ])), toFloats (sin (zeros #[2])))))
+    (Ok (lf #[3.0, 4.5, 6.0], lf #[6.0, 6.0, 6.0], lf #[1.0, 1.0], lf #[0.0, 0.0]))
+    "causal, then not"
+
+@test
+weightsAreReadFromASafetensorsFile : () -> () ! {Test, Process}
+weightsAreReadFromASafetensorsFile () =
+  assertEq
+    (torch (\() ->
+      let
+        w = openWeights (atRoot "tests/tiny.safetensors")
+      in let
+        m = weight w "layer.weight"
+      in let
+        ids = weight w "ids"
+      in let
+        missing = toResult (\() -> weight w "missing")
+      in let
+        answer =
+          (weightNames w, (shape m, dtype m, toFloats m), (dtype ids, toInts ids), item (weight w "scale"), errSays "no tensor named missing" missing)
+      in let u = closeWeights w in answer))
+    (Ok (ls #["layer.weight", "ids", "scale"], (li #[2, 2], Dtype.Float32, lf #[
+      1.5,
+      0.0 - 2.0,
+      0.25,
+      4.0
+    ]), (Dtype.Int64, li #[7, 0 - 8, 9]), 3.5, True))
+    "names, a half-precision matrix as floats, integers, a scalar, and a missing name"
+
+@test
+aFileThatIsNotWeightsIsAnErr : () -> () ! {Test, Process}
+aFileThatIsNotWeightsIsAnErr () =
+  assertTrue (isErr (torch (\() ->
+    openWeights (atRoot "shim/build.sh")))) "a shell script is not a safetensors file"
+
+@test
+anIgnoredTargetIsLeftOutOfTheLoss : () -> () ! {Test, Process}
+anIgnoredTargetIsLeftOutOfTheLoss () =
+  assertEq
+    (torch (\() ->
+      let
+        logits = fromFloats #[2, 2] #[0.0, 0.0, 5.0, 0.0 - 5.0]
+      in (
+        near (item (crossEntropyIgnoring (0 - 100) logits (fromInts #[2] #[1, 0 - 100]))) 0.6931472,
+        item (crossEntropyIgnoring (0 - 100) logits (fromInts #[2] #[1, 1])) > 5.0,
+        mpsAllocated () >= 0
+        )))
+    (Ok (True, True, True))
+    "ln 2 from the first row alone; both rows give more"
+
+@test
+aLinearSystemIsSolved : () -> () ! {Test, Process}
+aLinearSystemIsSolved () =
+  assertEq
+    (torch (\() ->
+      let
+        a = fromFloats #[2, 2] #[2.0, 1.0, 1.0, 3.0]
+      in let
+        x = fromFloats #[2, 2] #[1.0, 0.0, 2.0, 0.0 - 1.0]
+      in allclose 0.0001 (solve a (matmul a x)) x))
+    (Ok True)
+    "the X that a X was made from"
+
+-- The first of `paths` that opens.
+openFirst : List String -> Maybe Library ! Process
+openFirst Nil = Nothing
+openFirst (path :: rest) =
+  case Ffi.open path of
+    Ok lib -> Just lib
+    Err why -> openFirst rest
+
+-- The names of `functionNames` that the shim found first does not have.
+missingFunctions : () -> List String ! {Process, Exn String}
+missingFunctions () =
+  case openFirst (libraryPaths ()) of
+    Nothing -> #["no shim found"]
+    Just lib -> L.filter (\(name : String) -> isErr (Ffi.function lib name)) functionNames
+
+@test
+everyListedFunctionIsInTheShim : () -> () ! {Test, Process}
+everyListedFunctionIsInTheShim () =
+  assertEq (toResult missingFunctions, L.length functionNames > 155) (Ok Nil, True) "each name resolves, and the list is the whole header"
+
+@test
+theLargestAreFoundGatheredAndCounted : () -> () ! {Test, Process}
+theLargestAreFoundGatheredAndCounted () =
+  assertEq
+    (torch (\() ->
+      let
+        t = fromFloats #[2, 4] #[1.0, 9.0, 3.0, 7.0, 6.0, 2.0, 8.0, 4.0]
+      in let
+        top = topkIndices 2 1 t
+      in let
+        doubled = clone t
+      in let
+        u = mulInPlace (full #[2, 4] 2.0) doubled
+      in (toInts top, toFloats (gather 1 top t), toInts (bincount 5 top), toFloats (narrow 1 0 2 doubled))))
+    (Ok (li #[1, 3, 2, 0], lf #[9.0, 7.0, 8.0, 6.0], li #[1, 1, 1, 1, 0], lf #[
+      2.0,
+      18.0,
+      12.0,
+      4.0
+    ]))
+    "top two of each row, their values, how often each column was chosen, and a product in place"
+
+savedPath : () -> String ! Process
+savedPath () = atRoot "shim/build/test-saved.safetensors"
+
+@test
+weightsAreSavedInTheirOwnDtypesAndReadBack : () -> () ! {Test, Process}
+weightsAreSavedInTheirOwnDtypesAndReadBack () =
+  assertEq
+    (torch (\() ->
+      let
+        pixels = fromBytes #[2, 3] Dtype.UInt8 #[0; 1; 2; 253; 254; 255]
+      in let
+        half = cast Dtype.BFloat16 (fromFloats #[2] #[1.5, 0.0 - 2.0])
+      in let
+        u =
+          saveWeights (savedPath ()) #[
+            ("pixels", pixels),
+            ("half", half),
+            ("ids", fromInts #[2] #[7, 0 - 8]),
+            ("mask", eq (arange 0 2) (arange 0 2)),
+            ("wide", cast Dtype.Float64 (scalar 0.5))
+          ]
+      in let
+        w = openWeights (savedPath ())
+      in let
+        back = weight w "pixels"
+      in let
+        answer =
+          (
+            weightNames w,
+            (dtype back, shape back, toInts back),
+            (dtype (weight w "half"), dtype (storedWeight w "half"), toFloats (storedWeight w "half")),
+            (toInts (weight w "ids"), dtype (weight w "mask"), dtype (weight w "wide")),
+            errSays "two tensors are named same" (toResult (\() ->
+              saveWeights (savedPath ()) #[("same", half), ("same", half)]))
+            )
+      in let v = closeWeights w in answer))
+    (Ok (
+      (ls #["pixels", "half", "ids", "mask", "wide"]),
+      (Dtype.UInt8, li #[2, 3], li #[0, 1, 2, 253, 254, 255]),
+      (Dtype.Float32, Dtype.BFloat16, lf #[1.5, 0.0 - 2.0]),
+      (li #[7, 0 - 8], Dtype.Bool, Dtype.Float64),
+      True
+      ))
+    "bytes stay bytes, bfloat16 widens unless asked not to, and a repeated name is an Err"
+
+@test
+bytesGoInAndComeOutAsTheyAreStored : () -> () ! {Test, Process}
+bytesGoInAndComeOutAsTheyAreStored () =
+  assertEq
+    (torch (\() ->
+      let
+        one = fromBytes #[1] Dtype.Float32 #[0; 0; 128; 63]
+      in let
+        image = fromBytes #[1, 2, 2] Dtype.UInt8 #[10; 20; 30; 40]
+      in (
+        toFloats one,
+        byteInts (toBytes (fromFloats #[1] #[2.0])),
+        nbytes image,
+        byteInts (toBytes (permute #[0, 2, 1] image)),
+        errSays "2 bytes" (toResult (\() -> fromBytes #[3] Dtype.UInt8 #[1; 2]))
+        )))
+    (Ok (lf #[1.0], li #[0, 0, 0, 64], 4, li #[10, 30, 20, 40], True))
+    "1.0 and 2.0 as little-endian floats, and a transposed image copied contiguously"
+
+@test
+theSmallOperationsDoWhatPyTorchDoes : () -> () ! {Test, Process}
+theSmallOperationsDoWhatPyTorchDoes () =
+  assertEq
+    (torch (\() ->
+      let
+        x = fromFloats #[4] #[0.0 - 2.0, 0.0, 1.0, 3.0]
+      in let
+        ema = zeros #[4]
+      in let
+        u = lerpInPlace 0.25 x ema
+      in (
+        shape (permute #[2, 0, 1] (zeros #[2, 3, 4])),
+        toFloats (clamp (0.0 - 1.0) 2.0 x),
+        near (item (sum (silu (fromFloats #[2] #[0.0, 1.0])))) 0.7310586,
+        L.map (\(v : Float) -> near v 1.0) (toFloats (abs (rmsNorm (ones #[2]) 0.0 (fromFloats #[
+          2,
+          2
+        ] #[3.0, 0.0 - 3.0, 2.0, 2.0])))),
+        shape (randnOn Cpu #[2, 3]),
+        toFloats ema
+        )))
+    (Ok (li #[4, 2, 3], lf #[0.0 - 1.0, 0.0, 1.0, 2.0], True, lb #[True, True, True, True], li #[
+      2,
+      3
+    ], lf #[0.0 - 0.5, 0.0, 0.25, 0.75]))
+    "permute, clamp, silu, rmsNorm, randnOn and an average in place"
+
+sub' : Float -> Float -> Float
+sub' a b = a - b
+
+@test
+theLearningRateChangesAndGradientsAreClipped : () -> () ! {Test, Process}
+theLearningRateChangesAndGradientsAreClipped () =
+  assertEq
+    (torch (\() ->
+      let
+        p = requireGrad (zeros #[2])
+      in let
+        u = backward (sum (mul p (fromFloats #[2] #[3.0, 4.0])))
+      in let
+        norm = clipGradNorm 1.0 #[p]
+      in let
+        opt = sgd 1.0 #[p]
+      in let
+        v = setLearningRate opt 0.5
+      in let
+        w = step opt
+      in let
+        x = freeOptimizer opt
+      in (near norm 5.0, L.map (\(d : Float) -> near d 0.0) (L.zipWith sub' (toFloats p) #[
+        0.0 - 0.3,
+        0.0 - 0.4
+      ]))))
+    (Ok (True, lb #[True, True]))
+    "the norm before, then a half step along the clipped gradient"
+
+@test
+autocastRunsMatrixProductsInTheDtypeAsked : () -> () ! {Test, Process}
+autocastRunsMatrixProductsInTheDtypeAsked () =
+  assertEq
+    (torch (\() ->
+      let
+        a = ones #[2, 2]
+      in let
+        u = setFloat32MatmulPrecision "high"
+      in let
+        v = setFloat32MatmulPrecision "highest"
+      in let
+        badPrecision = toResult (\() -> setFloat32MatmulPrecision "fast")
+      in let
+        inside = autocast Cpu Dtype.BFloat16 (\() -> dtype (matmul a a))
+      in let
+        after = dtype (matmul a a)
+      in let
+        raised = toResult (\() -> autocast Cpu Dtype.BFloat16 (\() -> matmul a (ones #[3, 3])))
+      in (inside, after, isErr raised, dtype (matmul a a), errSays "not fast" badPrecision)))
+    (Ok (Dtype.BFloat16, Dtype.Float32, True, Dtype.Float32, True))
+    "inside, after, and after a raise; and a precision that is not one is an Err"
+
+@test
+imagesAreConvolvedNormalizedPooledAndResized : () -> () ! {Test, Process}
+imagesAreConvolvedNormalizedPooledAndResized () =
+  assertEq
+    (torch (\() ->
+      let
+        image = reshape #[1, 1, 2, 2] (fromFloats #[4] #[1.0, 2.0, 3.0, 4.0])
+      in let
+        features = conv2d (ones #[4, 1, 3, 3]) (Just (zeros #[4])) 1 1 1 image
+      in let
+        grouped = groupNorm 2 (ones #[4]) (zeros #[4]) features
+      in (
+        shape features,
+        toFloats (narrow 1 0 1 features),
+        near (item (mean grouped)) 0.0,
+        shape (convTranspose2d (ones #[4, 2, 2, 2]) Nothing 2 0 0 1 features),
+        toFloats (avgPool2d 2 2 image),
+        toFloats (interpolate Nearest 2 4 (reshape #[1, 1, 1, 2] (fromFloats #[2] #[1.0, 2.0]))),
+        shape (interpolate Bilinear 4 4 image)
+        )))
+    (Ok (li #[1, 4, 2, 2], lf #[10.0, 10.0, 10.0, 10.0], True, li #[1, 2, 4, 4], lf #[2.5], lf #[
+      1.0,
+      1.0,
+      2.0,
+      2.0,
+      1.0,
+      1.0,
+      2.0,
+      2.0
+    ], li #[1, 1, 4, 4]))
+    "a 3x3 sum, normalized groups, an upsampling, an average and two resizes"
+
+@test
+qwenImageNeedsTheseToo : () -> () ! {Test, Process}
+qwenImageNeedsTheseToo () =
+  assertEq
+    (torch (\() ->
+      let
+        x = fromFloats #[1, 4] #[1.0, 2.0, 3.0, 4.0]
+      in let
+        normed = layerNormWith 0.000001 #[4] Nothing Nothing x
+      in let
+        affine = layerNormWith 0.00001 #[4] (Just (full #[4] 2.0)) (Just (ones #[4])) x
+      in let
+        image = reshape #[1, 1, 2, 2] x
+      in let
+        q = zeros #[1, 1, 1, 2]
+      in let
+        k = zeros #[1, 1, 3, 2]
+      in let
+        v = fromFloats #[1, 1, 3, 1] #[3.0, 6.0, 9.0]
+      in let
+        kept = eq (fromInts #[1, 1, 1, 3] #[1, 1, 0]) (ones #[1, 1, 1, 3])
+      in let
+        additive = fromFloats #[1, 1, 1, 3] #[0.0, 0.0 - 1000000.0, 0.0]
+      in (
+        (near (item (mean normed)) 0.0, near (item (mean (mul normed normed))) 1.0),
+        near (item (mean affine)) 1.0,
+        (near (item (geluTanh (scalar 1.0))) 0.841192, toFloats (rsqrt (fromFloats #[2] #[
+          4.0,
+          0.25
+        ]))),
+        (item (amax x), toFloats (amaxDim 2 image)),
+        (toFloats (pad Zeros 1 0 0 1 image), toFloats (pad Replicate 0 1 0 0 image)),
+        (toFloats (attentionMasked False kept q k v), toFloats (attentionMasked False additive q k v))
+        )))
+    (Ok (
+      (True, True),
+      True,
+      (True, lf #[0.5, 2.0]),
+      (4.0, lf #[3.0, 4.0]),
+      (lf #[0.0, 1.0, 2.0, 0.0, 3.0, 4.0, 0.0, 0.0, 0.0], lf #[1.0, 2.0, 2.0, 3.0, 4.0, 4.0]),
+      (lf #[4.5], lf #[6.0])
+      ))
+    "layer norm with eps and without affine, tanh GELU, rsqrt, amax, padding, and masked attention"
+
+@test
+rewardsCompareSelectAndPool : () -> () ! {Test, Process}
+rewardsCompareSelectAndPool () =
+  assertEq
+    (torch (\() ->
+      let
+        a = fromFloats #[4] #[1.0, 2.0, 3.0, 4.0]
+      in let
+        b = fromFloats #[4] #[4.0, 2.0, 2.0, 1.0]
+      in let
+        bad = div (fromFloats #[3] #[1.0, 0.0, 0.0 - 1.0]) (fromFloats #[3] #[0.0, 0.0, 0.0])
+      in let
+        image = reshape #[1, 1, 2, 2] a
+      in (
+        (bools (lt a b), bools (le a b), bools (gt a b), bools (ge a b)),
+        (bools (ltScalar 2.5 a), bools (leScalar 2.0 a), bools (gtScalar 2.0 a), bools (geScalar 3.0 a)),
+        toFloats (selectWhere (gt a b) a b),
+        (bools (isFinite bad), bools (isNan bad), toFloats (nanToNum 0.0 9.0 (0.0 - 9.0) bad)),
+        (item (amin a), toFloats (aminDim 3 image)),
+        (toFloats (maxPool2d 2 2 0 image), shape (maxPool2d 3 1 1 image)),
+        toFloats (pad Reflect 1 1 0 0 (reshape #[1, 1, 1, 3] (fromFloats #[3] #[1.0, 2.0, 3.0])))
+        )))
+    (Ok (
+      (lb #[True, False, False, False], lb #[True, True, False, False], lb #[
+        False,
+        False,
+        True,
+        True
+      ], lb #[False, True, True, True]),
+      (lb #[True, True, False, False], lb #[True, True, False, False], lb #[
+        False,
+        False,
+        True,
+        True
+      ], lb #[False, False, True, True]),
+      (lf #[4.0, 2.0, 3.0, 4.0]),
+      (lb #[False, False, False], lb #[False, True, False], lf #[9.0, 0.0, 0.0 - 9.0]),
+      (1.0, lf #[1.0, 3.0]),
+      (lf #[4.0], li #[1, 1, 2, 2]),
+      (lf #[2.0, 1.0, 2.0, 3.0, 2.0])
+      ))
+    "comparisons, where, the non-finite, amin, max pooling and reflection"
+
+checkerValues : List Float
+checkerValues = #[1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0]
+
+@test
+editsRoundScatterAndResizeAsPillowDoes : () -> () ! {Test, Process}
+editsRoundScatterAndResizeAsPillowDoes () =
+  assertEq
+    (torch (\() ->
+      let
+        x = fromFloats #[5] #[0.5, 1.5, 2.5, 0.0 - 1.5, 2.7]
+      in let
+        rows = zeros #[3, 2]
+      in let
+        mask = gtScalar 0.0 (fromFloats #[2, 2] #[1.0, 0.0, 0.0, 1.0])
+      in let
+        checker = reshape #[1, 1, 4, 4] (fromFloats #[16] checkerValues)
+      in (
+        (toFloats (floor x), toFloats (round x)),
+        toFloats (indexPut (fromInts #[2] #[2, 0]) (fromFloats #[2, 2] #[5.0, 6.0, 7.0, 8.0]) rows),
+        toFloats (maskedScatter mask (fromFloats #[2] #[9.0, 8.0]) (zeros #[2, 2])),
+        (
+          L.zipWith near (toFloats (resizeAntialiased Bilinear 2 2 checker)) #[
+            0.5102041,
+            0.4897959,
+            0.4897959,
+            0.5102041
+          ],
+          L.zipWith near (toFloats (resizeAntialiased Bicubic 2 2 checker)) #[
+            0.5123284,
+            0.4876716,
+            0.4876716,
+            0.5123284
+          ],
+          shape (interpolate Bicubic 8 8 checker),
+          isErr (toResult (\() -> resizeAntialiased Nearest 2 2 checker))
+          )
+        )))
+    (Ok (
+      (lf #[0.0, 1.0, 2.0, 0.0 - 2.0, 2.0], lf #[0.0, 2.0, 2.0, 0.0 - 2.0, 3.0]),
+      (lf #[7.0, 8.0, 0.0, 0.0, 5.0, 6.0]),
+      (lf #[9.0, 0.0, 0.0, 8.0]),
+      (lb #[True, True, True, True], lb #[True, True, True, True], li #[1, 1, 8, 8], True)
+      ))
+    "floor, round half to even, rows put by index, a masked scatter, and a checkerboard shrunk as Pillow shrinks it"
+
+-- The bytes of the file at `path`, read by C's stdio: Idyll's `Std.Fs` reads
+-- only text.
+fileBytes : String -> Array UInt8 ! {Process, Exn String}
+fileBytes path =
+  let
+    libc = ok (Ffi.open "libc.so.6")
+  in let
+    fn = \(name : String) -> ok (Ffi.function libc name)
+  in let
+    file = ok (Ffi.callPtr (fn "fopen") (Ffi.Arg.String path :: Ffi.Arg.String "rb" :: Nil))
+  in if Ffi.isNull file
+    then throw "cannot open ${path}"
+    else let
+      u = ok (Ffi.callInt (fn "fseek") (Ffi.Arg.Ptr file :: Ffi.Arg.Int 0 :: Ffi.Arg.Int 2 :: Nil))
+    in let
+      n = ok (Ffi.callInt (fn "ftell") (Ffi.Arg.Ptr file :: Nil))
+    in let
+      v = ok (Ffi.callInt (fn "fseek") (Ffi.Arg.Ptr file :: Ffi.Arg.Int 0 :: Ffi.Arg.Int 0 :: Nil))
+    in let
+      read =
+        Ffi.withBuffer (n + 1) (\(p : Ptr) ->
+          case Ffi.callInt (fn "fread") (Ffi.Arg.Ptr p :: Ffi.Arg.Int 1 :: Ffi.Arg.Int n :: Ffi.Arg.Ptr file :: Nil) of
+            Err why -> Err why
+            Ok got -> Ffi.readUnsigned p 1 got)
+    in let
+      w = ok (Ffi.callInt (fn "fclose") (Ffi.Arg.Ptr file :: Nil))
+    in arrayFromList (L.map (\(b : Int) -> toUInt8 b) (ok read))
+
+ok : {a : Type} -> Result String a -> a ! Exn String
+ok (Ok x) = x
+ok (Err why) = throw why
+
+pngPath : () -> String ! Process
+pngPath () = atRoot "shim/build/test-image.png"
+
+jpegPath : () -> String ! Process
+jpegPath () = atRoot "shim/build/test-image.jpg"
+
+@test
+imagesAreWrittenAndReadBack : () -> () ! {Test, Process}
+imagesAreWrittenAndReadBack () =
+  assertEq
+    (torch (\() ->
+      let
+        image = fromBytes #[3, 2, 2] Dtype.UInt8 #[255; 0; 0; 255; 0; 255; 0; 255; 0; 0; 255; 255]
+      in let
+        u = writePng (pngPath ()) image
+      in let
+        back = readImage (pngPath ())
+      in let
+        v = writeJpeg 95 (jpegPath ()) image
+      in let
+        lossy = readImage (jpegPath ())
+      in let
+        fromBytesOfFile = toInts (decodeImage 0 (fileBytes (pngPath ())))
+      in (
+        (dtype back, shape back, toInts back == toInts image),
+        (shape (readImageChannels 1 (pngPath ())), shape (readImageChannels 4 (pngPath ()))),
+        (shape lossy, fromBytesOfFile == toInts image),
+        errSays "no-such-image.png" (toResult (\() ->
+          readImage (atRoot "shim/build/no-such-image.png"))),
+        errSays "UInt8" (toResult (\() -> writePng (pngPath ()) (zeros #[3, 2, 2])))
+        )))
+    (Ok ((Dtype.UInt8, li #[3, 2, 2], True), (li #[1, 2, 2], li #[4, 2, 2]), (li #[
+      3,
+      2,
+      2
+    ], True), True, True))
+    "a PNG round trip, its channels, a JPEG, decoding bytes, and the errors"
+
+-- `steps` AdamW steps of fitting `linear w b x` to `y`.
+adamSteps : Optimizer -> Tensor -> Tensor -> Tensor -> Tensor -> Int -> () ! Torch
+adamSteps opt w b x y steps = fit opt w b x y steps
+
+optimizerPath : () -> String ! Process
+optimizerPath () = atRoot "shim/build/test-optimizer.safetensors"
+
+-- The tensor named "optimizer.0.step" among `state`, or a zero.
+stepOf : List (String, Tensor) -> Tensor -> Tensor
+stepOf Nil found = found
+stepOf ((name, t) :: rest) found = stepOf rest (if name == "optimizer.0.step" then t else found)
+
+namesOf : List (String, Tensor) -> List String
+namesOf Nil = Nil
+namesOf ((name, t) :: rest) = name :: namesOf rest
+
+@test
+aResumedOptimizerTakesTheSameStep : () -> () ! {Test, Process}
+aResumedOptimizerTakesTheSameStep () =
+  assertEq
+    (torch (\() ->
+      let
+        x = fromFloats #[4, 1] #[0.0, 1.0, 2.0, 3.0]
+      in let
+        y = fromFloats #[4, 1] #[1.0, 3.0, 5.0, 7.0]
+      in let
+        w = requireGrad (zeros #[1, 1])
+      in let
+        b = requireGrad (zeros #[1])
+      in let
+        opt = adamw 0.1 0.01 #[w, b]
+      in let
+        u = adamSteps opt w b x y 5
+      in let
+        state = optimizerState opt
+      in let
+        v = saveWeights (optimizerPath ()) (L.append #[("w", w), ("b", b)] state)
+      in let
+        file = openWeights (optimizerPath ())
+      in let
+        saved = L.map (\(name : String) -> (name, weight file name)) (weightNames file)
+      in let
+        z = closeWeights file
+      in let
+        w2 = requireGrad (clone (detach w))
+      in let
+        b2 = requireGrad (clone (detach b))
+      in let
+        resumed = adamw 0.1 0.01 #[w2, b2]
+      in let
+        before = L.length (optimizerState resumed)
+      in let
+        a1 = loadOptimizerState resumed saved
+      in let
+        a2 = adamSteps opt w b x y 1
+      in let
+        a3 = adamSteps resumed w2 b2 x y 1
+      in let
+        fresh = adamw 0.1 0.01 #[requireGrad (clone (detach w))]
+      in let
+        answer =
+          (
+            namesOf state,
+            before,
+            itemInt (stepOf state (scalar 0.0)),
+            allclose 0.000001 w w2 and allclose 0.000001 b b2,
+            L.length (optimizerState fresh)
+            )
+      in let
+        a4 = freeOptimizer opt
+      in let a5 = freeOptimizer resumed in let a6 = freeOptimizer fresh in answer))
+    (Ok (
+      (ls #[
+        "optimizer.0.step",
+        "optimizer.0.exp_avg",
+        "optimizer.0.exp_avg_sq",
+        "optimizer.1.step",
+        "optimizer.1.exp_avg",
+        "optimizer.1.exp_avg_sq"
+      ]),
+      0,
+      5,
+      True,
+      0
+      ))
+    "AdamW's state through a file, and the step after it the same as the run that never stopped"
+
+-- Whether `w`'s gradient is within a hair of `g`.
+sameGrad : Tensor -> Tensor -> Bool ! Torch
+sameGrad g w =
+  case grad w of
+    Just h -> allclose 0.00001 g h
+    Nothing -> False
+
+gradOr : Tensor -> List Int -> Tensor ! Torch
+gradOr w shape =
+  case grad w of
+    Just g -> g
+    Nothing -> zeros shape
+
+@test
+checkpointingGivesTheSameGradients : () -> () ! {Test, Process}
+checkpointingGivesTheSameGradients () =
+  assertEq
+    (torch (\() ->
+      let
+        u = manualSeed 7
+      in let
+        w1 = requireGrad (randn #[8, 4])
+      in let
+        w2 = requireGrad (randn #[3, 8])
+      in let
+        x = randn #[5, 4]
+      in let
+        first = \(t : Tensor) -> tanh (linear w1 Nothing t)
+      in let
+        second = \(t : Tensor) -> linear w2 Nothing t
+      in let
+        lossOf = \(t : Tensor) -> mean (mul t t)
+      in let
+        plain = lossOf (second (first x))
+      in let
+        v = backward plain
+      in let
+        g1 = clone (gradOr w1 #[8, 4])
+      in let
+        g2 = clone (gradOr w2 #[3, 8])
+      in let
+        a = zeroGrad w1
+      in let
+        b = zeroGrad w2
+      in let
+        loss = checkpointSequential #[first, second] lossOf x
+      in (near loss (item plain), sameGrad g1 w1, sameGrad g2 w2)))
+    (Ok (True, True, True))
+    "the loss and both weights' gradients, recomputed"
+
+@test
+aPermutationAndTheLarger : () -> () ! {Test, Process}
+aPermutationAndTheLarger () =
+  assertEq
+    (torch (\() ->
+      let
+        p = randperm 6
+      in (toInts (bincount 6 p), toFloats (maximum (fromFloats #[3] #[1.0, 5.0, 3.0]) (fromFloats #[
+        3
+      ] #[4.0, 2.0, 3.0])))))
+    (Ok (li #[1, 1, 1, 1, 1, 1], lf #[4.0, 5.0, 3.0]))
+    "every index once, and the larger of each pair"
+
+abs' : Float -> Float
+abs' x = if x < 0.0 then 0.0 - x else x
+
+@test
+samplesAreDrawnInTheDtypeAsked : () -> () ! {Test, Process}
+samplesAreDrawnInTheDtypeAsked () =
+  assertEq
+    (torch (\() ->
+      let
+        u = manualSeed 3
+      in let
+        half = randnWith Dtype.BFloat16 Cpu #[200000]
+      in let
+        wide = cast Dtype.Float32 half
+      in let
+        unit = randWith Dtype.Float16 Cpu #[1000]
+      in (
+        (dtype half, dtype unit, shape half),
+        abs' (item (mean wide)) < 0.01,
+        abs' (item (sqrt (mean (mul wide wide))) - 1.0) < 0.01,
+        item (amin unit) >= 0.0 and item (amax unit) < 1.0,
+        errSays "floating" (toResult (\() -> randnWith Dtype.Int64 Cpu #[2]))
+        )))
+    (Ok ((Dtype.BFloat16, Dtype.Float16, li #[200000]), True, True, True, True))
+    "bfloat16 and float16 draws, standard normal and in [0, 1), and an integer dtype refused"
+
+-- `t` mod 256, as bytes.
+remainderOf256 : Tensor -> Tensor ! Torch
+remainderOf256 t =
+  cast Dtype.UInt8 (sub t (mulScalar 256.0 (floor (mulScalar (1.0 / 256.0) (cast Dtype.Float64 t)))))
+
+@test
+megabytesCrossIntoAndOutOfIdyllAtOnce : () -> () ! {Test, Process}
+megabytesCrossIntoAndOutOfIdyllAtOnce () =
+  assertEq
+    (torch (\() ->
+      let
+        n = 4 * 3 * 512 * 512
+      in let
+        image = remainderOf256 (reshape #[4, 3, 512, 512] (arange 0 n))
+      in let
+        bytes = toBytes image
+      in let
+        back = fromBytes #[4, 3, 512, 512] Dtype.UInt8 bytes
+      in let
+        floats = randn #[1024, 1024]
+      in (arrayLen bytes, allclose 0.0 (cast Dtype.Float32 back) (cast Dtype.Float32 image), allclose 0.0 (fromBytes #[
+        1024,
+        1024
+      ] Dtype.Float32 (toBytes floats)) floats)))
+    (Ok (3145728, True, True))
+    "three megabytes of pixels and four of floats, each there and back"

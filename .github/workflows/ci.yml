@@ -1,0 +1,63 @@
+# What `main` has to pass: the shim built and smoke-tested against the CPU
+# libtorch, the package's tests on each of Idyll's runtimes, Glade (the
+# default) and Silo (`--release`), the example, and the formatter with
+# nothing to change.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Idyll
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/idyll-org/Idyll/master/scripts/install.sh | sh
+          echo "$HOME/.idyll/bin" >> "$GITHUB_PATH"
+
+      - name: Install libtorch (CPU)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/libtorch.zip" "https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-2.14.1%2Bcpu.zip"
+          unzip -q "$RUNNER_TEMP/libtorch.zip" -d "$RUNNER_TEMP"
+          echo "LIBTORCH=$RUNNER_TEMP/libtorch" >> "$GITHUB_ENV"
+
+      - name: Build the shim
+        # Built, and its C smoke test run, against that libtorch; the Idyll
+        # code finds it through `IDYLL_TORCH_LIB`.
+        run: |
+          sh shim/build.sh test
+          echo "IDYLL_TORCH_LIB=$PWD/shim/build/libidyll_torch.so" >> "$GITHUB_ENV"
+
+      - name: Versions
+        run: |
+          idyll --version
+          c++ --version
+
+      - name: Format
+        run: |
+          idyll fmt --check src
+          idyll fmt --check examples/Xor/src
+
+      - name: Test (Glade)
+        run: idyll test
+      - name: Test (Silo)
+        run: idyll test --release
+
+      - name: Example (Xor)
+        run: idyll run examples/Xor

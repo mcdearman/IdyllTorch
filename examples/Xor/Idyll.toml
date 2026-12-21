@@ -1,0 +1,6 @@
+[package]
+name = "Xor"
+version = "0.1.0"
+
+[dependencies]
+Torch = { path = "../.." }

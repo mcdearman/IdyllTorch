@@ -1,0 +1,1535 @@
+-- Torch: PyTorch for Idyll, over the C shim in `shim/`, which must be built
+-- before anything here runs: see the README.
+--
+--   use Torch as T
+--
+--   main : () -> () ! {Process, Console}
+--   main () =
+--     let total = toResult (\() -> T.run (\() ->
+--       let x = T.fromFloats #[2, 2] #[1.0, 2.0, 3.0, 4.0] in
+--       T.item (T.sum (T.matmul x x))))
+--     in
+--     putStrLn "${total:?}"
+--
+-- Everything here runs inside `run` (or `withLibrary`), which opens the shim
+-- and answers the `TorchLib` effect the rest performs. A call libtorch
+-- rejects throws its message with `Exn String`, so `toResult` at the
+-- boundary turns a shape mismatch into an `Err`. What a function here does
+-- is the row `Torch`: `{TorchLib, Process, Exn String}`, and a function of
+-- your own that calls them says `! Torch`, or `! {Torch | e}`.
+--
+-- **A tensor is a handle to C memory**, and Idyll's collector does not free
+-- it. Wrap work in `scope`: every tensor made inside is freed when it
+-- returns, except those passed to `keep`. A tensor used after its scope has
+-- exited, or freed twice, crashes in C rather than throwing.
+--
+-- **One OS thread.** libtorch's grad mode, and the shim's scopes and last
+-- error, are per OS thread. A program that spawns no green thread is fine as
+-- it is; one that spawns must run with a single runtime worker (Glade and
+-- Silo take the number of workers from the environment; see the README), and
+-- must not use Torch from two green threads at once, since they would share
+-- one scope stack.
+--
+-- The dtype and device codes are the ones `shim/idyll_torch.h` declares; the
+-- two must change together.
+
+use Std.Ffi as Ffi
+use Std.Ffi (Arg, Ptr, Library, Function)
+use Std.Exn (Exn, throw, toResult)
+use Std.Collections.List as L
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.St as St
+use Std.String as S
+
+@pub
+@derive(Debug, PartialEq)
+data Dtype = Float32 | Float64 | Int64 | Bool | UInt8 | BFloat16 | Float16
+
+@pub
+@derive(Debug, PartialEq)
+data Device = Cpu | Cuda | Mps
+
+use Device.*
+
+@pub
+dtypeCode : Dtype -> Int
+dtypeCode Dtype.Float32 = 0
+dtypeCode Dtype.Float64 = 1
+dtypeCode Dtype.Int64 = 2
+dtypeCode Dtype.Bool = 3
+dtypeCode Dtype.UInt8 = 4
+dtypeCode Dtype.BFloat16 = 5
+dtypeCode Dtype.Float16 = 6
+
+@pub
+dtypeOfCode : Int -> Maybe Dtype
+dtypeOfCode c =
+  if c == 0
+    then Just Dtype.Float32
+    else if c == 1
+      then Just Dtype.Float64
+      else if c == 2
+        then Just Dtype.Int64
+        else if c == 3
+          then Just Dtype.Bool
+          else if c == 4
+            then Just Dtype.UInt8
+            else if c == 5
+              then Just Dtype.BFloat16
+              else if c == 6 then Just Dtype.Float16 else Nothing
+
+@pub
+deviceCode : Device -> Int
+deviceCode Cpu = 0
+deviceCode Cuda = 1
+deviceCode Mps = 2
+
+@pub
+deviceOfCode : Int -> Maybe Device
+deviceOfCode c =
+  if c == 0 then Just Cpu else if c == 1 then Just Cuda else if c == 2 then Just Mps else Nothing
+
+-- A tensor: a handle the shim owns until it is freed.
+@pub
+data Tensor = Tensor Ptr
+
+-- An optimizer over a fixed set of parameters.
+@pub
+data Optimizer = Optimizer Ptr
+
+-- An open `.safetensors` file.
+@pub
+data Weights = Weights Ptr
+
+-- How `interpolate` fills in the pixels between those it has.
+@pub
+@derive(Debug, PartialEq)
+data Interpolation = Nearest | Bilinear | Bicubic
+
+use Interpolation.*
+
+-- What `pad` fills the new border with.
+@pub
+@derive(Debug, PartialEq)
+data Padding = Zeros | Replicate | Reflect
+
+use Padding.*
+
+-- The open shim library, with its functions already looked up by name.
+@pub
+record Shim = {
+  library : Library,
+  functions : HashMap String Function
+  }
+
+-- The open shim, answered by `withLibrary`.
+@pub
+effect TorchLib where
+  shim : () -> Shim
+
+-- What a call of this package does: asks for the shim, calls C, and throws
+-- what libtorch rejects.
+@pub
+effect Torch = {TorchLib, Process, Exn String}
+
+-- --- running -----------------------------------------------------------------
+
+-- Where `run` looks for the shim, in order: `IDYLL_TORCH_LIB` alone if it is
+-- set; otherwise where `shim/build.sh` leaves it in a checkout of this package,
+-- then where `shim/build.sh install` puts it.
+@pub
+libraryPaths : () -> List String ! Process
+libraryPaths () =
+  case getEnv "IDYLL_TORCH_LIB" of
+    Just path -> path :: Nil
+    Nothing ->
+      let
+        home =
+          case getEnv "HOME" of
+            Just h -> h
+            Nothing -> "."
+      in #[
+        "shim/build/libidyll_torch.dylib",
+        "shim/build/libidyll_torch.so",
+        "${home}/.local/lib/libidyll_torch.dylib",
+        "${home}/.local/lib/libidyll_torch.so"
+      ]
+
+-- Run `body` against the shim at `path`.
+@pub
+withLibrary : {a : Type} -> String -> ((u : ()) -> a ! {Torch | e}) -> a ! {Process, Exn String | e}
+withLibrary path body =
+  case Ffi.open path of
+    Err why -> throw "cannot open the Torch shim at ${path}: ${why} (build it with shim/build.sh)"
+    Ok lib -> withShim lib body
+
+-- Answer the `TorchLib` effect from `lib`, looking every function up once
+-- now: a lookup on each call was a fifth of what a small call cost.
+withShim : {a : Type} -> Library -> ((u : ()) -> a ! {Torch | e}) -> a ! {Process, Exn String | e}
+withShim lib body =
+  let
+    functions =
+      L.foldl
+        (\(found : HashMap String Function) (name : String) ->
+          case Ffi.function lib name of
+            Ok f -> H.insert name f found
+            Err why -> found)
+        H.empty
+        functionNames
+  in let
+    opened = Shim { library = lib, functions = functions }
+  in handle body () with shim u k -> k opened
+
+-- The first of `paths` that opens.
+firstOpen : List String -> Maybe Library ! Process
+firstOpen Nil = Nothing
+firstOpen (path :: rest) =
+  case Ffi.open path of
+    Ok lib -> Just lib
+    Err why -> firstOpen rest
+
+-- A list written `["a", "b"]`, for a message.
+listed : List String -> String
+listed names = "[" ++ S.join ", " (L.map (\(n : String) -> "${n:?}") names) ++ "]"
+
+-- Run `body` against the first shim `libraryPaths` finds.
+@pub
+run : {a : Type} -> ((u : ()) -> a ! {Torch | e}) -> a ! {Process, Exn String | e}
+run body =
+  let
+    paths = libraryPaths ()
+  in case firstOpen paths of
+    Just lib -> withShim lib body
+    Nothing ->
+      throw "cannot find the Torch shim; tried ${listed paths}. Run shim/build.sh install in a checkout of IdyllTorch, or set IDYLL_TORCH_LIB"
+
+-- Every function `shim/idyll_torch.h` declares. One missing here still works,
+-- by being looked up when it is called; a test checks that none is.
+-- (One string split, rather than a list of strings: a list literal this long,
+-- folded over in `withShim`, takes the checker more memory than a machine has.)
+@pub(pkg)
+functionNames : List String
+functionNames =
+  S.split " " (
+    "mt_abs mt_adamw mt_add mt_add_inplace mt_add_scalar mt_allclose "
+      ++ "mt_amax mt_amax_dim mt_amin mt_amin_dim mt_arange mt_argmax "
+      ++ "mt_attention mt_attention_masked mt_autocast_enter mt_autocast_exit mt_avg_pool2d mt_backward "
+      ++ "mt_backward_with mt_bincount mt_cat mt_clamp mt_clear_error mt_clip_grad_norm "
+      ++ "mt_clone mt_compare_scalar mt_conv2d mt_conv_transpose2d mt_copy_bytes mt_copy_f64 "
+      ++ "mt_copy_i64 mt_cos mt_cross_entropy mt_cross_entropy_ignoring mt_cuda_available mt_decode_image "
+      ++ "mt_detach mt_device mt_div mt_dropout mt_dtype mt_embedding "
+      ++ "mt_eq mt_exp mt_floor mt_free mt_from_bytes mt_from_f64 "
+      ++ "mt_from_i64 mt_full mt_gather mt_ge mt_gelu mt_gelu_tanh "
+      ++ "mt_grad mt_group_norm mt_gt mt_index_put mt_index_select mt_interpolate "
+      ++ "mt_isfinite mt_isnan mt_item_f64 mt_item_i64 mt_keep mt_last_error "
+      ++ "mt_last_error_len mt_layer_norm mt_layer_norm_shape mt_le mt_lerp_inplace mt_linear "
+      ++ "mt_live_tensors mt_log mt_log_softmax mt_lt mt_manual_seed mt_masked_scatter "
+      ++ "mt_matmul mt_max_pool2d mt_maximum mt_mean mt_mean_dim mt_mps_allocated "
+      ++ "mt_mps_available mt_mse_loss mt_mul mt_mul_inplace mt_mul_scalar mt_nan_to_num "
+      ++ "mt_narrow mt_nbytes mt_ndim mt_neg mt_numel mt_ones "
+      ++ "mt_optim_free mt_optim_param_count mt_optim_set_lr mt_optim_state_get mt_optim_state_set mt_optim_step "
+      ++ "mt_optim_zero_grad mt_pad mt_permute mt_pow_scalar mt_rand mt_rand_with "
+      ++ "mt_randn mt_randn_on mt_randn_with mt_randperm mt_read_image mt_relu "
+      ++ "mt_requires_grad mt_reshape mt_resize mt_rms_norm mt_round mt_rsqrt "
+      ++ "mt_scalar_f64 mt_scope_enter mt_scope_exit mt_scope_size mt_set_float32_matmul_precision mt_set_grad_enabled "
+      ++ "mt_set_requires_grad mt_sgd mt_sigmoid mt_silu mt_sin mt_size "
+      ++ "mt_softmax mt_solve mt_sqrt mt_squeeze mt_stack mt_sub "
+      ++ "mt_sum mt_sum_dim mt_tanh mt_to_device mt_to_dtype mt_to_string "
+      ++ "mt_topk_indices mt_transpose mt_unsqueeze mt_weights_count mt_weights_free mt_weights_get "
+      ++ "mt_weights_get_stored mt_weights_name mt_weights_open mt_weights_writer_add mt_weights_writer_free mt_weights_writer_new "
+      ++ "mt_weights_writer_save mt_where mt_write_jpeg mt_write_png mt_zero_grad mt_zeros")
+
+-- --- lists -------------------------------------------------------------------
+
+-- `[i, i + 1, ..., n - 1]`.
+@pub(pkg)
+upTo : Int -> Int -> List Int
+upTo i n = if i < n then i :: upTo (i + 1) n else Nil
+
+-- The element at `i`, if there is one.
+@pub(pkg)
+at : {a : Type} -> List a -> Int -> Maybe a
+at Nil i = Nothing
+at (x :: rest) i = if i == 0 then Just x else if i < 0 then Nothing else at rest (i - 1)
+
+-- --- calling the shim --------------------------------------------------------
+
+ok : {a : Type} -> Result String a -> a ! Exn String
+ok (Ok x) = x
+ok (Err why) = throw why
+
+-- A function of the shim: from the table, or looked up if it is not there.
+sym : String -> Function ! Torch
+sym name =
+  let
+    opened = shim ()
+  in case H.lookup name opened.functions of
+    Just f -> f
+    Nothing -> ok (Ffi.function opened.library name)
+
+int : Int -> Arg
+int n = Arg.Int n
+
+float : Float -> Arg
+float x = Arg.Float x
+
+flag : Bool -> Arg
+flag b = Arg.Int (if b then 1 else 0)
+
+ptr : Ptr -> Arg
+ptr p = Arg.Ptr p
+
+raw : Tensor -> Arg
+raw (Tensor p) = Arg.Ptr p
+
+rawAddress : Tensor -> Int
+rawAddress (Tensor p) = Ffi.address p
+
+-- Throw the shim's recorded error, if the last call left one.
+check : String -> () ! Torch
+check name =
+  if ok (Ffi.callInt (sym "mt_last_error_len") Nil) == 0
+    then ()
+    else let
+      message = ok (Ffi.callString (sym "mt_last_error") Nil)
+    in let u = ok (Ffi.callUnit (sym "mt_clear_error") Nil) in throw "${name}: ${message}"
+
+-- A null handle is a failure, and the shim says why.
+tensorOf : String -> Ptr -> Tensor ! Torch
+tensorOf name p =
+  if Ffi.isNull p
+    then let u = check name in throw "${name}: the shim answered no tensor"
+    else Tensor p
+
+tensorCall : String -> List Arg -> Tensor ! Torch
+tensorCall name args = tensorOf name (ok (Ffi.callPtr (sym name) args))
+
+intCall : String -> List Arg -> Int ! Torch
+intCall name args = let n = ok (Ffi.callInt (sym name) args) in let u = check name in n
+
+floatCall : String -> List Arg -> Float ! Torch
+floatCall name args = let x = ok (Ffi.callFloat (sym name) args) in let u = check name in x
+
+-- A float-answering call whose leading arguments are tensors.
+floatListCall : String -> List Tensor -> List Arg -> Float ! Torch
+floatListCall name ts rest =
+  let
+    f = sym name
+  in let
+    answer =
+      withInts (L.map rawAddress ts) (\(p : Ptr) ->
+        Ffi.callFloat f (L.append (ptr p :: int (L.length ts) :: Nil) rest))
+  in let x = ok answer in let u = check name in x
+
+unitCall : String -> List Arg -> () ! Torch
+unitCall name args = let u = ok (Ffi.callUnit (sym name) args) in check name
+
+-- Lend `xs` to C as an `int64_t` array for the length of `body`. The body must
+-- not throw, or the buffer is not freed: it answers a `Result` to unwrap after.
+withInts
+   : {a : Type}
+  -> List Int
+  -> (Ptr
+  -> Result String a ! {Process | e})
+  -> Result String a ! {Process | e}
+withInts xs body =
+  Ffi.withBuffer (8 * (L.length xs + 1)) (\(p : Ptr) ->
+    case Ffi.writeInts p 8 xs of
+      Err why -> Err why
+      Ok u -> body p)
+
+-- A call whose leading arguments are a shape: `(const int64_t *shape, ndim, ...)`.
+shapedCall : String -> List Int -> List Arg -> Tensor ! Torch
+shapedCall name shape rest =
+  let
+    f = sym name
+  in let
+    answer =
+      withInts shape (\(p : Ptr) ->
+        Ffi.callPtr f (L.append (ptr p :: int (L.length shape) :: Nil) rest))
+  in tensorOf name (ok answer)
+
+-- A call whose leading arguments are tensors: `(const mt_tensor *ts, n, ...)`.
+listCall : String -> List Tensor -> List Arg -> Ptr ! Torch
+listCall name ts rest =
+  let
+    f = sym name
+  in let
+    answer =
+      withInts (L.map rawAddress ts) (\(p : Ptr) ->
+        Ffi.callPtr f (L.append (ptr p :: int (L.length ts) :: Nil) rest))
+  in ok answer
+
+-- Copy `bytes` to C's memory at `p`, all at once, over the runtime's
+-- `ffiWriteInts`: one array in, not a call per byte. (The array of integers
+-- is built in place: `Array.map` pushes onto an array, which copies it, and
+-- takes minutes over megabytes.)
+writeBytes : Ptr -> Array UInt8 -> Result String () ! Process
+writeBytes p bytes =
+  let
+    n = arrayLen bytes
+  in ffiWriteInts (Ffi.address p) 1 (St.freeze (St.forRange 0 n (\i m ->
+    St.set m i (toInt (arrayGetOr (toUInt8 0) bytes i))) (St.newArray n 0)))
+
+-- The `count` bytes at `p`, copied out at once over the runtime's
+-- `ffiReadInts`: one array out, not a call per byte.
+readBytes : Ptr -> Int -> Result String (Array UInt8) ! Process
+readBytes p count =
+  case ffiReadInts (Ffi.address p) 1 False count of
+    Ok xs ->
+      let
+        n = arrayLen xs
+      in Ok (St.freeze (St.forRange 0 n (\i m ->
+        St.set m i (toUInt8 (arrayGetOr 0 xs i))) (St.newArray n (toUInt8 0))))
+    Err why -> Err why
+
+-- --- memory ------------------------------------------------------------------
+
+-- Free a tensor now. It must not be used again.
+@pub
+free : Tensor -> () ! Torch
+free t = unitCall "mt_free" (raw t :: Nil)
+
+-- Run `body`, then free every tensor made inside that was not `keep`-ed. A
+-- throw from the body frees them too, and travels on.
+@pub
+scope : {a : Type} -> ((u : ()) -> a ! {Torch | e}) -> a ! {Torch | e}
+scope body =
+  let
+    n = intCall "mt_scope_enter" Nil
+  in case toResult body of
+    Ok answer -> let u = unitCall "mt_scope_exit" Nil in answer
+    Err why -> let u = unitCall "mt_scope_exit" Nil in throw why
+
+-- Hand a tensor to the enclosing scope, so it outlives this one. Outside every
+-- scope it belongs to nobody and lives until `free`.
+@pub
+keep : Tensor -> Tensor ! Torch
+keep t = let u = unitCall "mt_keep" (raw t :: Nil) in t
+
+-- How many tensors the innermost scope owns, 0 outside every scope: what it
+-- would free if it exited now.
+@pub
+scopeSize : () -> Int ! Torch
+scopeSize () = intCall "mt_scope_size" Nil
+
+-- How many tensor handles are alive in the whole process, across threads.
+@pub
+liveTensors : () -> Int ! Torch
+liveTensors () = intCall "mt_live_tensors" Nil
+
+-- --- process-wide state ------------------------------------------------------
+
+@pub
+manualSeed : Int -> () ! Torch
+manualSeed seed = unitCall "mt_manual_seed" (int seed :: Nil)
+
+@pub
+cudaAvailable : () -> Bool ! Torch
+cudaAvailable () = intCall "mt_cuda_available" Nil != 0
+
+@pub
+mpsAvailable : () -> Bool ! Torch
+mpsAvailable () = intCall "mt_mps_available" Nil != 0
+
+-- Bytes the MPS device holds for tensors right now; 0 where there is no MPS.
+@pub
+mpsAllocated : () -> Int ! Torch
+mpsAllocated () = intCall "mt_mps_allocated" Nil
+
+-- The best device this machine has.
+@pub
+defaultDevice : () -> Device ! Torch
+defaultDevice () = if cudaAvailable () then Cuda else if mpsAvailable () then Mps else Cpu
+
+-- Run `body` without recording gradients.
+@pub
+noGrad : {a : Type} -> ((u : ()) -> a ! {Torch | e}) -> a ! {Torch | e}
+noGrad body =
+  let
+    previous = intCall "mt_set_grad_enabled" (int 0 :: Nil)
+  in case toResult body of
+    Ok answer -> let n = intCall "mt_set_grad_enabled" (int previous :: Nil) in answer
+    Err why -> let n = intCall "mt_set_grad_enabled" (int previous :: Nil) in throw why
+
+-- How `Float32` matrix products may run on CUDA: "highest", strict float32
+-- and libtorch's default; "high", TensorFloat-32, several times faster on an
+-- A100 or later; or "medium", bfloat16 inside. For the whole process: call it
+-- once, before training.
+@pub
+setFloat32MatmulPrecision : String -> () ! Torch
+setFloat32MatmulPrecision precision =
+  unitCall "mt_set_float32_matmul_precision" (Arg.String precision :: Nil)
+
+-- Run `body` under autocast on `device`: the operations libtorch lists for it
+-- (matrix products, convolutions, attention) run in the floating `dtype`,
+-- `BFloat16` or `Float16`, while the rest stay as they are. Nests; what was
+-- set before comes back after, a throw too.
+@pub
+autocast : {a : Type} -> Device -> Dtype -> ((u : ()) -> a ! {Torch | e}) -> a ! {Torch | e}
+autocast d dt body =
+  let
+    u = unitCall "mt_autocast_enter" (int (deviceCode d) :: int (dtypeCode dt) :: Nil)
+  in case toResult body of
+    Ok answer -> let v = unitCall "mt_autocast_exit" Nil in answer
+    Err why -> let v = unitCall "mt_autocast_exit" Nil in throw why
+
+-- --- creation ----------------------------------------------------------------
+--
+-- A new tensor is `Float32` on the CPU unless the function says otherwise; `to`
+-- and `cast` move it.
+
+@pub
+zeros : List Int -> Tensor ! Torch
+zeros shape = shapedCall "mt_zeros" shape (int 0 :: int 0 :: Nil)
+
+@pub
+ones : List Int -> Tensor ! Torch
+ones shape = shapedCall "mt_ones" shape (int 0 :: int 0 :: Nil)
+
+@pub
+full : List Int -> Float -> Tensor ! Torch
+full shape value = shapedCall "mt_full" shape (float value :: int 0 :: int 0 :: Nil)
+
+-- Standard normal samples.
+@pub
+randn : List Int -> Tensor ! Torch
+randn shape = shapedCall "mt_randn" shape (int 0 :: Nil)
+
+-- Standard normal samples made on `d` by its own generator: no copy from the
+-- CPU, but a seed gives different values on different devices.
+@pub
+randnOn : Device -> List Int -> Tensor ! Torch
+randnOn d shape = shapedCall "mt_randn_on" shape (int (deviceCode d) :: Nil)
+
+-- Standard normal samples drawn in `dtype` on `d` by that device's generator,
+-- not drawn as `Float32` and cast: the noise a model sampled the same way
+-- expects. Which values a draw gives depends on the device and dtype.
+@pub
+randnWith : Dtype -> Device -> List Int -> Tensor ! Torch
+randnWith dt d shape =
+  shapedCall "mt_randn_with" shape (int (dtypeCode dt) :: int (deviceCode d) :: Nil)
+
+-- Uniform samples in [0, 1) drawn in `dtype` on `d`.
+@pub
+randWith : Dtype -> Device -> List Int -> Tensor ! Torch
+randWith dt d shape =
+  shapedCall "mt_rand_with" shape (int (dtypeCode dt) :: int (deviceCode d) :: Nil)
+
+-- A random permutation of `0 .. n - 1`, as an `Int64` tensor: the order to
+-- visit a dataset in.
+@pub
+randperm : Int -> Tensor ! Torch
+randperm n = tensorCall "mt_randperm" (int n :: int 0 :: Nil)
+
+-- Uniform samples in [0, 1).
+@pub
+rand : List Int -> Tensor ! Torch
+rand shape = shapedCall "mt_rand" shape (int 0 :: Nil)
+
+-- The `Int64` tensor `[start, start + 1, ..., stop - 1]`.
+@pub
+arange : Int -> Int -> Tensor ! Torch
+arange start stop = tensorCall "mt_arange" (int start :: int stop :: int 1 :: int 0 :: Nil)
+
+-- A zero-dimensional tensor.
+@pub
+scalar : Float -> Tensor ! Torch
+scalar value = tensorCall "mt_scalar_f64" (float value :: int 0 :: int 0 :: Nil)
+
+-- A tensor of `shape` holding `xs` in row-major order.
+@pub
+fromFloats : List Int -> List Float -> Tensor ! Torch
+fromFloats shape xs =
+  let
+    f = sym "mt_from_f64"
+  in let
+    n = L.length xs
+  in let
+    answer =
+      Ffi.withBuffer (8 * (n + 1)) (\(values : Ptr) ->
+        case Ffi.writeFloats values 8 xs of
+          Err why -> Err why
+          Ok u ->
+            withInts shape (\(dims : Ptr) ->
+              Ffi.callPtr f (ptr values :: int n :: ptr dims :: int (L.length shape) :: int 0 :: int 0 :: Nil)))
+  in tensorOf "fromFloats" (ok answer)
+
+-- An `Int64` tensor of `shape` holding `xs` in row-major order.
+@pub
+fromInts : List Int -> List Int -> Tensor ! Torch
+fromInts shape xs =
+  let
+    f = sym "mt_from_i64"
+  in let
+    answer =
+      withInts xs (\(values : Ptr) ->
+        withInts shape (\(dims : Ptr) ->
+          Ffi.callPtr f (ptr values :: int (L.length xs) :: ptr dims :: int (L.length shape) :: int 0 :: Nil)))
+  in tensorOf "fromInts" (ok answer)
+
+-- A tensor of `shape` and `dtype` whose little-endian bytes are `bytes`, which
+-- must be exactly as many as it holds: a `UInt8` image is one byte a pixel and
+-- channel, a `Float32` four bytes an element.
+@pub
+fromBytes : List Int -> Dtype -> Array UInt8 -> Tensor ! Torch
+fromBytes shape d bytes =
+  let
+    f = sym "mt_from_bytes"
+  in let
+    n = arrayLen bytes
+  in let
+    answer =
+      Ffi.withBuffer (n + 1) (\(values : Ptr) ->
+        case writeBytes values bytes of
+          Err why -> Err why
+          Ok u ->
+            withInts shape (\(dims : Ptr) ->
+              Ffi.callPtr f (ptr values :: int n :: ptr dims :: int (L.length shape) :: int (dtypeCode d) :: int 0 :: Nil)))
+  in tensorOf "fromBytes" (ok answer)
+
+-- --- inspection --------------------------------------------------------------
+
+@pub
+ndim : Tensor -> Int ! Torch
+ndim t = intCall "mt_ndim" (raw t :: Nil)
+
+@pub
+size : Tensor -> Int -> Int ! Torch
+size t dim = intCall "mt_size" (raw t :: int dim :: Nil)
+
+@pub
+shape : Tensor -> List Int ! Torch
+shape t = L.map (\(d : Int) -> size t d) (upTo 0 (ndim t))
+
+@pub
+numel : Tensor -> Int ! Torch
+numel t = intCall "mt_numel" (raw t :: Nil)
+
+@pub
+dtype : Tensor -> Dtype ! Torch
+dtype t =
+  case dtypeOfCode (intCall "mt_dtype" (raw t :: Nil)) of
+    Just d -> d
+    Nothing -> throw "dtype: the shim answered a code this package does not know"
+
+@pub
+device : Tensor -> Device ! Torch
+device t =
+  case deviceOfCode (intCall "mt_device" (raw t :: Nil)) of
+    Just d -> d
+    Nothing -> throw "device: the shim answered a code this package does not know"
+
+@pub
+requiresGrad : Tensor -> Bool ! Torch
+requiresGrad t = intCall "mt_requires_grad" (raw t :: Nil) != 0
+
+-- The value of a one-element tensor.
+@pub
+item : Tensor -> Float ! Torch
+item t = floatCall "mt_item_f64" (raw t :: Nil)
+
+@pub
+itemInt : Tensor -> Int ! Torch
+itemInt t = intCall "mt_item_i64" (raw t :: Nil)
+
+-- Every element, in row-major order.
+@pub
+toFloats : Tensor -> List Float ! Torch
+toFloats t =
+  let
+    f = sym "mt_copy_f64"
+  in let
+    n = numel t
+  in let
+    answer =
+      Ffi.withBuffer (8 * (n + 1)) (\(p : Ptr) ->
+        case Ffi.callInt f (raw t :: ptr p :: int n :: Nil) of
+          Err why -> Err why
+          Ok copied -> Ffi.readFloats p 8 copied)
+  in let xs = ok answer in let u = check "toFloats" in xs
+
+@pub
+toInts : Tensor -> List Int ! Torch
+toInts t =
+  let
+    f = sym "mt_copy_i64"
+  in let
+    n = numel t
+  in let
+    answer =
+      Ffi.withBuffer (8 * (n + 1)) (\(p : Ptr) ->
+        case Ffi.callInt f (raw t :: ptr p :: int n :: Nil) of
+          Err why -> Err why
+          Ok copied -> Ffi.readInts p 8 copied)
+  in let xs = ok answer in let u = check "toInts" in xs
+
+-- The size of the tensor's data in bytes, in its own dtype.
+@pub
+nbytes : Tensor -> Int ! Torch
+nbytes t = intCall "mt_nbytes" (raw t :: Nil)
+
+-- The tensor's data as little-endian bytes in its own dtype, row-major, from
+-- a copy on the CPU: what `fromBytes` takes back.
+@pub
+toBytes : Tensor -> Array UInt8 ! Torch
+toBytes t =
+  let
+    f = sym "mt_copy_bytes"
+  in let
+    n = nbytes t
+  in let
+    answer =
+      Ffi.withBuffer (n + 1) (\(p : Ptr) ->
+        case Ffi.callInt f (raw t :: ptr p :: int n :: Nil) of
+          Err why -> Err why
+          Ok copied -> readBytes p copied)
+  in let bytes = ok answer in let u = check "toBytes" in bytes
+
+-- The tensor as PyTorch prints it.
+@pub
+toString : Tensor -> String ! Torch
+toString t =
+  let
+    f = sym "mt_to_string"
+  in let
+    n = intCall "mt_to_string" (raw t :: ptr Ffi.null :: int 0 :: Nil)
+  in ok (Ffi.withBuffer (n + 1) (\(p : Ptr) ->
+    case Ffi.callInt f (raw t :: ptr p :: int n :: Nil) of
+      Err why -> Err why
+      Ok m -> Ok (Ffi.readText p n)))
+
+-- --- conversion --------------------------------------------------------------
+
+@pub
+to : Device -> Tensor -> Tensor ! Torch
+to d t = tensorCall "mt_to_device" (raw t :: int (deviceCode d) :: Nil)
+
+@pub
+cast : Dtype -> Tensor -> Tensor ! Torch
+cast d t = tensorCall "mt_to_dtype" (raw t :: int (dtypeCode d) :: Nil)
+
+@pub
+clone : Tensor -> Tensor ! Torch
+clone t = tensorCall "mt_clone" (raw t :: Nil)
+
+-- The same values, cut out of the gradient graph.
+@pub
+detach : Tensor -> Tensor ! Torch
+detach t = tensorCall "mt_detach" (raw t :: Nil)
+
+-- --- shape -------------------------------------------------------------------
+
+@pub
+reshape : List Int -> Tensor -> Tensor ! Torch
+reshape shape t =
+  let
+    f = sym "mt_reshape"
+  in let
+    answer =
+      withInts shape (\(p : Ptr) -> Ffi.callPtr f (raw t :: ptr p :: int (L.length shape) :: Nil))
+  in tensorOf "reshape" (ok answer)
+
+@pub
+transpose : Int -> Int -> Tensor -> Tensor ! Torch
+transpose dim0 dim1 t = tensorCall "mt_transpose" (raw t :: int dim0 :: int dim1 :: Nil)
+
+@pub
+squeeze : Int -> Tensor -> Tensor ! Torch
+squeeze dim t = tensorCall "mt_squeeze" (raw t :: int dim :: Nil)
+
+@pub
+unsqueeze : Int -> Tensor -> Tensor ! Torch
+unsqueeze dim t = tensorCall "mt_unsqueeze" (raw t :: int dim :: Nil)
+
+@pub
+cat : Int -> List Tensor -> Tensor ! Torch
+cat dim ts = tensorOf "cat" (listCall "mt_cat" ts (int dim :: Nil))
+
+@pub
+stack : Int -> List Tensor -> Tensor ! Torch
+stack dim ts = tensorOf "stack" (listCall "mt_stack" ts (int dim :: Nil))
+
+-- The slices of `t` along `dim` that the `Int64` tensor `index` names.
+@pub
+indexSelect : Int -> Tensor -> Tensor -> Tensor ! Torch
+indexSelect dim index t = tensorCall "mt_index_select" (raw t :: int dim :: raw index :: Nil)
+
+-- The elements of `t` along `dim` that the `Int64` tensor `index`, of the same
+-- rank, names.
+@pub
+gather : Int -> Tensor -> Tensor -> Tensor ! Torch
+gather dim index t = tensorCall "mt_gather" (raw t :: int dim :: raw index :: Nil)
+
+-- A copy of `t` with the rows (along dimension 0) that the `Int64` tensor
+-- `index` names replaced by the rows of `values`. Gradients flow to both.
+@pub
+indexPut : Tensor -> Tensor -> Tensor -> Tensor ! Torch
+indexPut index values t = tensorCall "mt_index_put" (raw t :: raw index :: raw values :: Nil)
+
+-- A copy of `t` with the elements where the `Bool` tensor `mask` holds
+-- replaced, in row-major order, by the first elements of `source`.
+@pub
+maskedScatter : Tensor -> Tensor -> Tensor -> Tensor ! Torch
+maskedScatter mask source t =
+  tensorCall "mt_masked_scatter" (raw t :: raw mask :: raw source :: Nil)
+
+-- `length` slices of `t` along `dim`, from `start`.
+@pub
+narrow : Int -> Int -> Int -> Tensor -> Tensor ! Torch
+narrow dim start length t =
+  tensorCall "mt_narrow" (raw t :: int dim :: int start :: int length :: Nil)
+
+-- The dimensions of `t` in the order `dims` names them: `permute #[0, 2, 3, 1]`
+-- takes (N, C, H, W) to (N, H, W, C).
+@pub
+permute : List Int -> Tensor -> Tensor ! Torch
+permute dims t =
+  let
+    f = sym "mt_permute"
+  in let
+    answer =
+      withInts dims (\(p : Ptr) -> Ffi.callPtr f (raw t :: ptr p :: int (L.length dims) :: Nil))
+  in tensorOf "permute" (ok answer)
+
+-- --- arithmetic --------------------------------------------------------------
+--
+-- Elementwise, with PyTorch's broadcasting.
+
+@pub
+add : Tensor -> Tensor -> Tensor ! Torch
+add a b = tensorCall "mt_add" (raw a :: raw b :: Nil)
+
+@pub
+sub : Tensor -> Tensor -> Tensor ! Torch
+sub a b = tensorCall "mt_sub" (raw a :: raw b :: Nil)
+
+@pub
+mul : Tensor -> Tensor -> Tensor ! Torch
+mul a b = tensorCall "mt_mul" (raw a :: raw b :: Nil)
+
+@pub
+div : Tensor -> Tensor -> Tensor ! Torch
+div a b = tensorCall "mt_div" (raw a :: raw b :: Nil)
+
+@pub
+matmul : Tensor -> Tensor -> Tensor ! Torch
+matmul a b = tensorCall "mt_matmul" (raw a :: raw b :: Nil)
+
+-- The X for which `a` X = `b`, where `a` is square. It is solved on the CPU,
+-- whatever device the arguments are on, and answered on `b`'s.
+@pub
+solve : Tensor -> Tensor -> Tensor ! Torch
+solve a b = tensorCall "mt_solve" (raw a :: raw b :: Nil)
+
+@pub
+addScalar : Float -> Tensor -> Tensor ! Torch
+addScalar s a = tensorCall "mt_add_scalar" (raw a :: float s :: Nil)
+
+@pub
+mulScalar : Float -> Tensor -> Tensor ! Torch
+mulScalar s a = tensorCall "mt_mul_scalar" (raw a :: float s :: Nil)
+
+@pub
+powScalar : Float -> Tensor -> Tensor ! Torch
+powScalar exponent a = tensorCall "mt_pow_scalar" (raw a :: float exponent :: Nil)
+
+-- Every element held between `lo` and `hi`.
+@pub
+clamp : Float -> Float -> Tensor -> Tensor ! Torch
+clamp lo hi a = tensorCall "mt_clamp" (raw a :: float lo :: float hi :: Nil)
+
+@pub
+neg : Tensor -> Tensor ! Torch
+neg a = tensorCall "mt_neg" (raw a :: Nil)
+
+@pub
+exp : Tensor -> Tensor ! Torch
+exp a = tensorCall "mt_exp" (raw a :: Nil)
+
+@pub
+log : Tensor -> Tensor ! Torch
+log a = tensorCall "mt_log" (raw a :: Nil)
+
+@pub
+sqrt : Tensor -> Tensor ! Torch
+sqrt a = tensorCall "mt_sqrt" (raw a :: Nil)
+
+@pub
+abs : Tensor -> Tensor ! Torch
+abs a = tensorCall "mt_abs" (raw a :: Nil)
+
+@pub
+tanh : Tensor -> Tensor ! Torch
+tanh a = tensorCall "mt_tanh" (raw a :: Nil)
+
+@pub
+sigmoid : Tensor -> Tensor ! Torch
+sigmoid a = tensorCall "mt_sigmoid" (raw a :: Nil)
+
+@pub
+relu : Tensor -> Tensor ! Torch
+relu a = tensorCall "mt_relu" (raw a :: Nil)
+
+@pub
+gelu : Tensor -> Tensor ! Torch
+gelu a = tensorCall "mt_gelu" (raw a :: Nil)
+
+-- GELU with the tanh approximation, PyTorch's `approximate="tanh"`.
+@pub
+geluTanh : Tensor -> Tensor ! Torch
+geluTanh a = tensorCall "mt_gelu_tanh" (raw a :: Nil)
+
+-- `1 / sqrt x`, elementwise.
+@pub
+rsqrt : Tensor -> Tensor ! Torch
+rsqrt a = tensorCall "mt_rsqrt" (raw a :: Nil)
+
+@pub
+floor : Tensor -> Tensor ! Torch
+floor a = tensorCall "mt_floor" (raw a :: Nil)
+
+-- To the nearest integer, halves to the even one: `round` of 2.5 is 2.0.
+@pub
+round : Tensor -> Tensor ! Torch
+round a = tensorCall "mt_round" (raw a :: Nil)
+
+-- `x * sigmoid x`.
+@pub
+silu : Tensor -> Tensor ! Torch
+silu a = tensorCall "mt_silu" (raw a :: Nil)
+
+@pub
+sin : Tensor -> Tensor ! Torch
+sin a = tensorCall "mt_sin" (raw a :: Nil)
+
+@pub
+cos : Tensor -> Tensor ! Torch
+cos a = tensorCall "mt_cos" (raw a :: Nil)
+
+-- --- reductions --------------------------------------------------------------
+
+@pub
+sum : Tensor -> Tensor ! Torch
+sum a = tensorCall "mt_sum" (raw a :: Nil)
+
+@pub
+mean : Tensor -> Tensor ! Torch
+mean a = tensorCall "mt_mean" (raw a :: Nil)
+
+-- Along `dim`, which is dropped.
+@pub
+sumDim : Int -> Tensor -> Tensor ! Torch
+sumDim dim a = tensorCall "mt_sum_dim" (raw a :: int dim :: int 0 :: Nil)
+
+@pub
+meanDim : Int -> Tensor -> Tensor ! Torch
+meanDim dim a = tensorCall "mt_mean_dim" (raw a :: int dim :: int 0 :: Nil)
+
+@pub
+argmax : Int -> Tensor -> Tensor ! Torch
+argmax dim a = tensorCall "mt_argmax" (raw a :: int dim :: int 0 :: Nil)
+
+-- The largest element, as a zero-dimensional tensor.
+@pub
+amax : Tensor -> Tensor ! Torch
+amax a = tensorCall "mt_amax" (raw a :: Nil)
+
+-- The largest along `dim`, which is dropped.
+@pub
+amaxDim : Int -> Tensor -> Tensor ! Torch
+amaxDim dim a = tensorCall "mt_amax_dim" (raw a :: int dim :: int 0 :: Nil)
+
+-- The smallest element, as a zero-dimensional tensor.
+@pub
+amin : Tensor -> Tensor ! Torch
+amin a = tensorCall "mt_amin" (raw a :: Nil)
+
+-- The smallest along `dim`, which is dropped.
+@pub
+aminDim : Int -> Tensor -> Tensor ! Torch
+aminDim dim a = tensorCall "mt_amin_dim" (raw a :: int dim :: int 0 :: Nil)
+
+-- The positions of the `k` largest elements along `dim`, largest first.
+@pub
+topkIndices : Int -> Int -> Tensor -> Tensor ! Torch
+topkIndices k dim a = tensorCall "mt_topk_indices" (raw a :: int k :: int dim :: Nil)
+
+-- How often each of 0 .. length-1 occurs in an `Int64` tensor of any shape.
+@pub
+bincount : Int -> Tensor -> Tensor ! Torch
+bincount length a = tensorCall "mt_bincount" (raw a :: int length :: Nil)
+
+@pub
+softmax : Int -> Tensor -> Tensor ! Torch
+softmax dim a = tensorCall "mt_softmax" (raw a :: int dim :: Nil)
+
+@pub
+logSoftmax : Int -> Tensor -> Tensor ! Torch
+logSoftmax dim a = tensorCall "mt_log_softmax" (raw a :: int dim :: Nil)
+
+-- --- comparison --------------------------------------------------------------
+
+-- Elementwise equality, as a `Bool` tensor.
+@pub
+eq : Tensor -> Tensor -> Tensor ! Torch
+eq a b = tensorCall "mt_eq" (raw a :: raw b :: Nil)
+
+-- Elementwise `a < b`, `a <= b`, `a > b` and `a >= b`, as `Bool` tensors.
+@pub
+lt : Tensor -> Tensor -> Tensor ! Torch
+lt a b = tensorCall "mt_lt" (raw a :: raw b :: Nil)
+
+@pub
+le : Tensor -> Tensor -> Tensor ! Torch
+le a b = tensorCall "mt_le" (raw a :: raw b :: Nil)
+
+@pub
+gt : Tensor -> Tensor -> Tensor ! Torch
+gt a b = tensorCall "mt_gt" (raw a :: raw b :: Nil)
+
+@pub
+ge : Tensor -> Tensor -> Tensor ! Torch
+ge a b = tensorCall "mt_ge" (raw a :: raw b :: Nil)
+
+-- The larger of `a` and `b`, elementwise, broadcasting.
+@pub
+maximum : Tensor -> Tensor -> Tensor ! Torch
+maximum a b = tensorCall "mt_maximum" (raw a :: raw b :: Nil)
+
+-- Each element of `a` against `s`: `ltScalar 0.5 a` is `a < 0.5`.
+@pub
+ltScalar : Float -> Tensor -> Tensor ! Torch
+ltScalar s a = tensorCall "mt_compare_scalar" (raw a :: float s :: int 0 :: Nil)
+
+@pub
+leScalar : Float -> Tensor -> Tensor ! Torch
+leScalar s a = tensorCall "mt_compare_scalar" (raw a :: float s :: int 1 :: Nil)
+
+@pub
+gtScalar : Float -> Tensor -> Tensor ! Torch
+gtScalar s a = tensorCall "mt_compare_scalar" (raw a :: float s :: int 2 :: Nil)
+
+@pub
+geScalar : Float -> Tensor -> Tensor ! Torch
+geScalar s a = tensorCall "mt_compare_scalar" (raw a :: float s :: int 3 :: Nil)
+
+-- The elements of `a` where the `Bool` tensor `cond` holds and of `b`
+-- elsewhere, broadcasting all three.
+@pub
+selectWhere : Tensor -> Tensor -> Tensor -> Tensor ! Torch
+selectWhere cond a b = tensorCall "mt_where" (raw cond :: raw a :: raw b :: Nil)
+
+-- Whether each element is finite: neither infinite nor NaN.
+@pub
+isFinite : Tensor -> Tensor ! Torch
+isFinite a = tensorCall "mt_isfinite" (raw a :: Nil)
+
+@pub
+isNan : Tensor -> Tensor ! Torch
+isNan a = tensorCall "mt_isnan" (raw a :: Nil)
+
+-- NaN, positive infinity and negative infinity replaced by `nan`, `posinf`
+-- and `neginf`.
+@pub
+nanToNum : Float -> Float -> Float -> Tensor -> Tensor ! Torch
+nanToNum nan posinf neginf a =
+  tensorCall "mt_nan_to_num" (raw a :: float nan :: float posinf :: float neginf :: Nil)
+
+-- Whether every element of `a` is within `tolerance` of `b`'s.
+@pub
+allclose : Float -> Tensor -> Tensor -> Bool ! Torch
+allclose tolerance a b =
+  intCall "mt_allclose" (raw a :: raw b :: float 0.0 :: float tolerance :: Nil) != 0
+
+-- --- neural network functions ------------------------------------------------
+
+-- A tensor that may not be there, as C takes it: the null pointer if not.
+maybeRaw : Maybe Tensor -> Arg
+maybeRaw (Just t) = raw t
+maybeRaw Nothing = ptr Ffi.null
+
+-- `input` times `weight` transposed, plus `bias` if there is one.
+@pub
+linear : Tensor -> Maybe Tensor -> Tensor -> Tensor ! Torch
+linear weight bias input = tensorCall "mt_linear" (raw input :: raw weight :: maybeRaw bias :: Nil)
+
+-- The rows of `weight` that the `Int64` tensor `indices` names.
+@pub
+embedding : Tensor -> Tensor -> Tensor ! Torch
+embedding weight indices = tensorCall "mt_embedding" (raw weight :: raw indices :: Nil)
+
+-- Normalize over the trailing dimensions `weight` has.
+@pub
+layerNorm : Tensor -> Tensor -> Tensor -> Tensor ! Torch
+layerNorm weight bias input =
+  tensorCall "mt_layer_norm" (raw input :: raw weight :: raw bias :: float 0.00001 :: Nil)
+
+-- Layer normalization over the trailing dimensions `shape` names, with `eps`
+-- and an optional elementwise `weight` and `bias`: `layerNormWith 0.000001
+-- #[d] Nothing Nothing x` is the form without an affine transform.
+@pub
+layerNormWith : Float -> List Int -> Maybe Tensor -> Maybe Tensor -> Tensor -> Tensor ! Torch
+layerNormWith eps shape weight bias input =
+  let
+    f = sym "mt_layer_norm_shape"
+  in let
+    w = maybeRaw weight
+  in let
+    b = maybeRaw bias
+  in let
+    answer =
+      withInts shape (\(p : Ptr) ->
+        Ffi.callPtr f (raw input :: ptr p :: int (L.length shape) :: w :: b :: float eps :: Nil))
+  in tensorOf "layerNormWith" (ok answer)
+
+paddingCode : Padding -> Int
+paddingCode Zeros = 0
+paddingCode Replicate = 1
+paddingCode Reflect = 2
+
+-- Pad the last two dimensions with zeros, copies of the edge, or its
+-- reflection: `left` and `right` columns on the last, `top` and `bottom` rows
+-- on the one before, as `torch.nn.functional.pad` does with
+-- `(left, right, top, bottom)`.
+@pub
+pad : Padding -> Int -> Int -> Int -> Int -> Tensor -> Tensor ! Torch
+pad mode left right top bottom input =
+  tensorCall "mt_pad" (raw input :: int left :: int right :: int top :: int bottom :: int (paddingCode mode) :: Nil)
+
+-- Divide by the root mean square over the trailing dimensions `weight` has,
+-- plus `eps`, and scale by `weight`.
+@pub
+rmsNorm : Tensor -> Float -> Tensor -> Tensor ! Torch
+rmsNorm weight eps input = tensorCall "mt_rms_norm" (raw input :: raw weight :: float eps :: Nil)
+
+-- Normalize each of `groups` groups of channels, dimension 1, then scale and
+-- shift each channel by `weight` and `bias`.
+@pub
+groupNorm : Int -> Tensor -> Tensor -> Tensor -> Tensor ! Torch
+groupNorm groups weight bias input =
+  tensorCall "mt_group_norm" (raw input :: int groups :: raw weight :: raw bias :: float 0.00001 :: Nil)
+
+-- A 2-D convolution of `input` (N, C, H, W) by `weight` (out, C / groups, kH,
+-- kW), with the same `stride` and `padding` on both spatial dimensions.
+@pub
+conv2d : Tensor -> Maybe Tensor -> Int -> Int -> Int -> Tensor -> Tensor ! Torch
+conv2d weight bias stride padding groups input =
+  tensorCall "mt_conv2d" (raw input :: raw weight :: maybeRaw bias :: int stride :: int padding :: int groups :: Nil)
+
+-- The transpose of `conv2d`, for upsampling: `weight` is (C, out / groups, kH,
+-- kW), and `outputPadding` adds to one side of the output.
+@pub
+convTranspose2d : Tensor -> Maybe Tensor -> Int -> Int -> Int -> Int -> Tensor -> Tensor ! Torch
+convTranspose2d weight bias stride padding outputPadding groups input =
+  tensorCall "mt_conv_transpose2d" (raw input :: raw weight :: maybeRaw bias :: int stride :: int padding :: int outputPadding :: int groups :: Nil)
+
+-- The mean of each `kernel` by `kernel` window, `stride` apart.
+@pub
+avgPool2d : Int -> Int -> Tensor -> Tensor ! Torch
+avgPool2d kernel stride input =
+  tensorCall "mt_avg_pool2d" (raw input :: int kernel :: int stride :: Nil)
+
+-- The largest of each `kernel` by `kernel` window, `stride` apart, with
+-- `padding` on every side that no window's maximum comes from.
+@pub
+maxPool2d : Int -> Int -> Int -> Tensor -> Tensor ! Torch
+maxPool2d kernel stride padding input =
+  tensorCall "mt_max_pool2d" (raw input :: int kernel :: int stride :: int padding :: Nil)
+
+interpolationCode : Interpolation -> Int
+interpolationCode Nearest = 0
+interpolationCode Bilinear = 1
+interpolationCode Bicubic = 2
+
+-- `input` (N, C, H, W) resized to `height` by `width`; `Bilinear` and
+-- `Bicubic` do not align corners, as PyTorch does by default.
+@pub
+interpolate : Interpolation -> Int -> Int -> Tensor -> Tensor ! Torch
+interpolate mode height width input =
+  tensorCall "mt_resize" (raw input :: int height :: int width :: int (interpolationCode mode) :: int 0 :: Nil)
+
+-- `interpolate` with antialiasing: shrinking, `Bilinear` and `Bicubic` filter
+-- every pixel a new one covers, giving what Pillow's resize gives, instead of
+-- sampling a few. Growing, it is `interpolate`. `Nearest` has none, and throws.
+@pub
+resizeAntialiased : Interpolation -> Int -> Int -> Tensor -> Tensor ! Torch
+resizeAntialiased mode height width input =
+  tensorCall "mt_resize" (raw input :: int height :: int width :: int (interpolationCode mode) :: int 1 :: Nil)
+
+@pub
+dropout : Float -> Bool -> Tensor -> Tensor ! Torch
+dropout p training input = tensorCall "mt_dropout" (raw input :: float p :: flag training :: Nil)
+
+-- Mean cross entropy of `logits`, shaped (N, C), against `Int64` classes (N).
+@pub
+crossEntropy : Tensor -> Tensor -> Tensor ! Torch
+crossEntropy logits target = tensorCall "mt_cross_entropy" (raw logits :: raw target :: Nil)
+
+-- The same, with positions whose target is `ignore` left out of the mean: the
+-- way to keep padding out of a loss.
+@pub
+crossEntropyIgnoring : Int -> Tensor -> Tensor -> Tensor ! Torch
+crossEntropyIgnoring ignore logits target =
+  tensorCall "mt_cross_entropy_ignoring" (raw logits :: raw target :: int ignore :: Nil)
+
+@pub
+mseLoss : Tensor -> Tensor -> Tensor ! Torch
+mseLoss input target = tensorCall "mt_mse_loss" (raw input :: raw target :: Nil)
+
+-- Scaled dot-product attention over the last two dimensions, (..., T, D). With
+-- `causal`, a position attends only to itself and earlier ones.
+@pub
+attention : Bool -> Tensor -> Tensor -> Tensor -> Tensor ! Torch
+attention causal query key value =
+  tensorCall "mt_attention" (raw query :: raw key :: raw value :: flag causal :: Nil)
+
+-- `attention` with `mask`, broadcastable to (..., T, S): a `Bool` mask says
+-- which keys each query may attend to (a key-padding mask is (N, 1, 1, S)),
+-- and a floating one is added to the scores. libtorch refuses a mask together
+-- with `causal`; fold causality into the mask instead.
+@pub
+attentionMasked : Bool -> Tensor -> Tensor -> Tensor -> Tensor -> Tensor ! Torch
+attentionMasked causal mask query key value =
+  tensorCall "mt_attention_masked" (raw query :: raw key :: raw value :: raw mask :: flag causal :: Nil)
+
+-- --- autograd ----------------------------------------------------------------
+
+-- Mark `t` as a parameter to differentiate with respect to; answers `t`.
+@pub
+requireGrad : Tensor -> Tensor ! Torch
+requireGrad t = let u = unitCall "mt_set_requires_grad" (raw t :: int 1 :: Nil) in t
+
+-- Fill in the gradient of every parameter `loss` was computed from.
+@pub
+backward : Tensor -> () ! Torch
+backward loss = unitCall "mt_backward" (raw loss :: Nil)
+
+-- Backpropagate from `t`, which need not be a scalar, taking `gradient` as
+-- the loss's gradient with respect to it.
+@pub
+backwardWith : Tensor -> Tensor -> () ! Torch
+backwardWith gradient t = unitCall "mt_backward_with" (raw t :: raw gradient :: Nil)
+
+-- The inputs of each of `segments` in turn, from `input`, and the last
+-- one's output: `segments` run in order.
+forwardAll
+   : List ((x : Tensor)
+  -> Tensor ! {Torch | e})
+  -> List Tensor
+  -> Tensor
+  -> List Tensor ! {Torch | e}
+forwardAll Nil made x = L.reverse (x :: made)
+forwardAll (f :: rest) made x = forwardAll rest (x :: made) (f x)
+
+-- Activation checkpointing over a model split into `segments`, each a
+-- function from one tensor to the next: run them on `input` keeping only
+-- each segment's input, take `lossOf` the last output, and fill in every
+-- parameter's gradient by running each segment again, last first, as its
+-- gradient is needed. Answers the loss. What it saves is every activation
+-- inside a segment; what it costs is a second forward pass. A segment must
+-- give the same answer twice: one with dropout draws a different mask the
+-- second time.
+@pub
+checkpointSequential
+   : List ((x : Tensor)
+  -> Tensor ! {Torch | e})
+  -> ((x : Tensor)
+  -> Tensor ! {Torch | e})
+  -> Tensor
+  -> Float ! {Torch | e}
+checkpointSequential segments lossOf input =
+  let
+    bounds = noGrad (\() -> forwardAll segments Nil input)
+  in let
+    n = L.length segments
+  in let
+    last =
+      case at bounds n of
+        Just t -> t
+        Nothing -> input
+  in let
+    out = requireGrad (detach last)
+  in let
+    loss = lossOf out
+  in let
+    value = item loss
+  in let
+    u = backward loss
+  in let
+    v =
+      L.foldr
+        (\(kf : (Int, (x : Tensor) -> Tensor ! {Torch | e})) (carried : Maybe Tensor) ->
+          case carried of
+            Nothing -> Nothing
+            Just g ->
+              case kf of
+                (k, f) ->
+                  scope (\() ->
+                    case at bounds k of
+                      Nothing -> Nothing
+                      Just b ->
+                        let
+                          x = requireGrad (detach b)
+                        in let
+                          w = backwardWith g (f x)
+                        in case grad x of
+                          Just gx -> Just (keep gx)
+                          Nothing -> Nothing))
+        (grad out)
+        (L.zip (upTo 0 n) segments)
+  in value
+
+-- The gradient `backward` left on `t`, if any.
+@pub
+grad : Tensor -> Maybe Tensor ! Torch
+grad t =
+  let
+    p = ok (Ffi.callPtr (sym "mt_grad") (raw t :: Nil))
+  in let u = check "grad" in if Ffi.isNull p then Nothing else Just (Tensor p)
+
+@pub
+zeroGrad : Tensor -> () ! Torch
+zeroGrad t = unitCall "mt_zero_grad" (raw t :: Nil)
+
+-- `t += alpha * other`, in place and outside the gradient graph.
+@pub
+addInPlace : Float -> Tensor -> Tensor -> () ! Torch
+addInPlace alpha other t = unitCall "mt_add_inplace" (raw t :: raw other :: float alpha :: Nil)
+
+-- `t *= other`, in place and outside the gradient graph.
+@pub
+mulInPlace : Tensor -> Tensor -> () ! Torch
+mulInPlace other t = unitCall "mt_mul_inplace" (raw t :: raw other :: Nil)
+
+-- `t += weight * (end - t)`, in place and outside the gradient graph: an
+-- exponential moving average of weights is `lerpInPlace 0.001 live ema`.
+@pub
+lerpInPlace : Float -> Tensor -> Tensor -> () ! Torch
+lerpInPlace weight end t = unitCall "mt_lerp_inplace" (raw t :: raw end :: float weight :: Nil)
+
+-- Scale the gradients of `params` together so their total 2-norm is at most
+-- `maxNorm`; answers the norm they had before.
+@pub
+clipGradNorm : Float -> List Tensor -> Float ! Torch
+clipGradNorm maxNorm params = floatListCall "mt_clip_grad_norm" params (float maxNorm :: Nil)
+
+-- --- optimizers --------------------------------------------------------------
+--
+-- An optimizer holds its parameters, so they stay alive until `freeOptimizer`
+-- even if their handles are freed. It is not owned by any scope.
+
+optimizerOf : String -> Ptr -> Optimizer ! Torch
+optimizerOf name p =
+  if Ffi.isNull p
+    then let u = check name in throw "${name}: the shim answered no optimizer"
+    else Optimizer p
+
+rawOptimizer : Optimizer -> Arg
+rawOptimizer (Optimizer p) = Arg.Ptr p
+
+@pub
+sgd : Float -> List Tensor -> Optimizer ! Torch
+sgd lr params =
+  optimizerOf "sgd" (listCall "mt_sgd" params (float lr :: float 0.0 :: float 0.0 :: Nil))
+
+-- AdamW with PyTorch's default betas and epsilon.
+@pub
+adamw : Float -> Float -> List Tensor -> Optimizer ! Torch
+adamw lr weightDecay params =
+  optimizerOf "adamw" (listCall "mt_adamw" params (float lr :: float 0.9 :: float 0.999 :: float 0.00000001 :: float weightDecay :: Nil))
+
+-- Update every parameter from its gradient.
+@pub
+step : Optimizer -> () ! Torch
+step o = unitCall "mt_optim_step" (rawOptimizer o :: Nil)
+
+-- Clear every parameter's gradient.
+@pub
+zeroGrads : Optimizer -> () ! Torch
+zeroGrads o = unitCall "mt_optim_zero_grad" (rawOptimizer o :: Nil)
+
+-- Set the learning rate of every parameter, keeping the optimizer's state
+-- (AdamW's moments): the way to warm up or decay it.
+@pub
+setLearningRate : Optimizer -> Float -> () ! Torch
+setLearningRate o lr = unitCall "mt_optim_set_lr" (rawOptimizer o :: float lr :: Nil)
+
+stateFields : List String
+stateFields = #["step", "exp_avg", "exp_avg_sq", "max_exp_avg_sq", "momentum_buffer"]
+
+-- Everything the optimizer has learned about its parameters, named
+-- `optimizer.<i>.<field>` for parameter `i` in the order they were given:
+-- AdamW's `step`, `exp_avg` and `exp_avg_sq`, SGD's `momentum_buffer`. Save it
+-- with the weights, `saveWeights path (L.append weights (optimizerState opt))`,
+-- for a run to resume where it stopped. Copies, on the parameters' devices.
+@pub
+optimizerState : Optimizer -> List (String, Tensor) ! Torch
+optimizerState o =
+  let
+    f = sym "mt_optim_state_get"
+  in let
+    count = intCall "mt_optim_param_count" (rawOptimizer o :: Nil)
+  in L.concatMap
+    (\(i : Int) ->
+      L.concatMap
+        (\(field : String) ->
+          let
+            p = ok (Ffi.callPtr f (rawOptimizer o :: int i :: Arg.String field :: Nil))
+          in let
+            u = check "optimizerState"
+          in if Ffi.isNull p then Nil else ("optimizer.${i}.${field}", Tensor p) :: Nil)
+        stateFields)
+    (upTo 0 count)
+
+-- One tensor of a checkpoint into `o`, if it is named as `optimizerState`
+-- names one.
+loadOne : Optimizer -> (String, Tensor) -> () ! Torch
+loadOne o (name, t) =
+  let
+    parts = S.split "." name
+  in if L.length parts != 3
+    then ()
+    else case (at parts 0, at parts 1, at parts 2) of
+      (Just "optimizer", Just index, Just field) ->
+        case S.toInt index of
+          Just i ->
+            unitCall "mt_optim_state_set" (rawOptimizer o :: int i :: Arg.String field :: raw t :: Nil)
+          Nothing -> ()
+      other -> ()
+
+-- Load what `optimizerState` answered into an optimizer over the same
+-- parameters, in the same order. Tensors named otherwise are passed over, so a
+-- whole checkpoint's can be handed in.
+@pub
+loadOptimizerState : Optimizer -> List (String, Tensor) -> () ! Torch
+loadOptimizerState o tensors =
+  L.foldl (\(u : ()) (nt : (String, Tensor)) -> loadOne o nt) () tensors
+
+@pub
+freeOptimizer : Optimizer -> () ! Torch
+freeOptimizer o = unitCall "mt_optim_free" (rawOptimizer o :: Nil)
+
+-- --- images ----------------------------------------------------------------
+--
+-- Read and written by stb_image in the shim. An image is a `UInt8` tensor (C,
+-- H, W) on the CPU; `cast Float32` and `mulScalar (1.0 / 255.0)` make it
+-- one a network takes.
+
+-- The PNG, JPEG, BMP, GIF (its first frame), TGA, PSD, HDR or PNM image at
+-- `path`, as RGB: (3, H, W).
+@pub
+readImage : String -> Tensor ! Torch
+readImage path = readImageChannels 3 path
+
+-- The same with `channels` channels: 1 grey, 2 grey and alpha, 3 RGB, 4 RGBA,
+-- or 0 for as many as the file has.
+@pub
+readImageChannels : Int -> String -> Tensor ! Torch
+readImageChannels channels path =
+  tensorCall "mt_read_image" (Arg.String path :: int channels :: Nil)
+
+-- An image from the bytes of an image file, with `channels` channels as
+-- `readImageChannels` takes them: one fetched over the network, say.
+@pub
+decodeImage : Int -> Array UInt8 -> Tensor ! Torch
+decodeImage channels bytes =
+  let
+    f = sym "mt_decode_image"
+  in let
+    n = arrayLen bytes
+  in let
+    answer =
+      Ffi.withBuffer (n + 1) (\(values : Ptr) ->
+        case writeBytes values bytes of
+          Err why -> Err why
+          Ok u -> Ffi.callPtr f (ptr values :: int n :: int channels :: Nil))
+  in tensorOf "decodeImage" (ok answer)
+
+-- Write a `UInt8` image, (C, H, W) with 1 to 4 channels or (H, W), as a PNG.
+@pub
+writePng : String -> Tensor -> () ! Torch
+writePng path image = unitCall "mt_write_png" (Arg.String path :: raw image :: Nil)
+
+-- Write a `UInt8` image with 1 or 3 channels as a JPEG of `quality` 1 to 100.
+@pub
+writeJpeg : Int -> String -> Tensor -> () ! Torch
+writeJpeg quality path image =
+  unitCall "mt_write_jpeg" (Arg.String path :: raw image :: int quality :: Nil)
+
+-- --- weight files ------------------------------------------------------------
+--
+-- A `.safetensors` file, as Hugging Face publishes models. Opening one reads
+-- only its header; `weight` reads one tensor. Close it with `closeWeights`.
+
+rawWeights : Weights -> Arg
+rawWeights (Weights p) = Arg.Ptr p
+
+@pub
+openWeights : String -> Weights ! Torch
+openWeights path =
+  let
+    p = ok (Ffi.callPtr (sym "mt_weights_open") (Arg.String path :: Nil))
+  in if Ffi.isNull p
+    then let u = check "openWeights" in throw "openWeights: the shim answered no file"
+    else Weights p
+
+-- The name of every tensor in the file, in the file's order.
+@pub
+weightNames : Weights -> List String ! Torch
+weightNames w =
+  let
+    f = sym "mt_weights_name"
+  in L.map (\(i : Int) ->
+    ok (Ffi.callString f (rawWeights w :: int i :: Nil))) (upTo 0 (intCall "mt_weights_count" (rawWeights w :: Nil)))
+
+-- The named tensor, on the CPU: `Float32` if it is stored as any float but
+-- `Float64`, `UInt8` if stored as bytes, and `Int64` if stored as any other
+-- integer.
+@pub
+weight : Weights -> String -> Tensor ! Torch
+weight w name = tensorCall "mt_weights_get" (rawWeights w :: Arg.String name :: Nil)
+
+-- The named tensor, on the CPU, in the dtype it is stored as: `BFloat16` and
+-- `Float16` stay as they are. A stored 8-, 16- or 32-bit signed integer is
+-- `Int64`, having no dtype here.
+@pub
+storedWeight : Weights -> String -> Tensor ! Torch
+storedWeight w name = tensorCall "mt_weights_get_stored" (rawWeights w :: Arg.String name :: Nil)
+
+@pub
+closeWeights : Weights -> () ! Torch
+closeWeights w = unitCall "mt_weights_free" (rawWeights w :: Nil)
+
+-- Hand each of `tensors` to the shim's `writer`, in order.
+writeEach : Arg -> List (String, Tensor) -> () ! Torch
+writeEach writer Nil = ()
+writeEach writer ((name, t) :: rest) =
+  let
+    u = unitCall "mt_weights_writer_add" (writer :: Arg.String name :: raw t :: Nil)
+  in writeEach writer rest
+
+-- Write `tensors` to a `.safetensors` file at `path`, each under its name and in
+-- its own dtype, in the order given. The file is written beside `path` and
+-- renamed over it, so one being replaced is never left half written.
+@pub
+saveWeights : String -> List (String, Tensor) -> () ! Torch
+saveWeights path tensors =
+  let
+    p = ok (Ffi.callPtr (sym "mt_weights_writer_new") Nil)
+  in let
+    u = check "saveWeights"
+  in let
+    writer = ptr p
+  in let
+    written =
+      toResult (\() ->
+        let
+          v = writeEach writer tensors
+        in unitCall "mt_weights_writer_save" (writer :: Arg.String path :: Nil))
+  in let
+    x = unitCall "mt_weights_writer_free" (writer :: Nil)
+  in case written of
+    Ok y -> ()
+    Err why -> throw "saveWeights: ${why}"

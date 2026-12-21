@@ -1,0 +1,89 @@
+-- A two-layer network learns XOR, on the GPU where there is one.
+--
+--   shim/build.sh
+--   idyll run examples/Xor
+--
+-- (Idyll runs a program on one worker unless it spawns threads, and this one
+-- spawns none: see the README on threads.)
+
+use Torch as T
+use Std.Exn (toResult)
+use Std.Collections.List as L
+use Std.String as S
+
+-- One training step; answers the loss before the update.
+trainStep
+   : T.Optimizer
+  -> T.Tensor
+  -> T.Tensor
+  -> T.Tensor
+  -> T.Tensor
+  -> T.Tensor
+  -> T.Tensor
+  -> Float ! T.Torch
+trainStep opt w1 b1 w2 b2 x y =
+  T.scope (\() ->
+    let
+      hidden = T.tanh (T.linear w1 (Just b1) x)
+    in let
+      loss = T.mseLoss (T.linear w2 (Just b2) hidden) y
+    in let u = T.zeroGrads opt in let v = T.backward loss in let w = T.step opt in T.item loss)
+
+train
+   : T.Optimizer
+  -> T.Tensor
+  -> T.Tensor
+  -> T.Tensor
+  -> T.Tensor
+  -> T.Tensor
+  -> T.Tensor
+  -> Int
+  -> Int
+  -> () ! {T.Torch, Console}
+train opt w1 b1 w2 b2 x y step steps =
+  if step < steps
+    then let
+      loss = trainStep opt w1 b1 w2 b2 x y
+    in let
+      u = if step % 100 == 0 then putStrLn "step ${step}: loss ${loss}" else ()
+    in train opt w1 b1 w2 b2 x y (step + 1) steps
+    else ()
+
+xor : () -> List Float ! {T.Torch, Console}
+xor () =
+  T.scope (\() ->
+    let
+      device = T.defaultDevice ()
+    in let
+      u = putStrLn "device: ${device:?}"
+    in let
+      v = T.manualSeed 0
+    in let
+      x = T.to device (T.fromFloats #[4, 2] #[0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])
+    in let
+      y = T.to device (T.fromFloats #[4, 1] #[0.0, 1.0, 1.0, 0.0])
+    in let
+      w1 = T.requireGrad (T.to device (T.randn #[8, 2]))
+    in let
+      b1 = T.requireGrad (T.to device (T.zeros #[8]))
+    in let
+      w2 = T.requireGrad (T.to device (T.randn #[1, 8]))
+    in let
+      b2 = T.requireGrad (T.to device (T.zeros #[1]))
+    in let
+      opt = T.adamw 0.05 0.0 #[w1, b1, w2, b2]
+    in let
+      z = train opt w1 b1 w2 b2 x y 0 500
+    in let
+      a = T.freeOptimizer opt
+    in T.toFloats (T.noGrad (\() -> T.linear w2 (Just b2) (T.tanh (T.linear w1 (Just b1) x)))))
+
+-- A list of floats written `[a, b]`.
+shown : List Float -> String
+shown xs = "[" ++ S.join ", " (L.map (\(x : Float) -> "${x}") xs) ++ "]"
+
+main : () -> () ! Eff
+main () =
+  case toResult (\() -> T.run xor) of
+    Ok predictions -> putStrLn "XOR of 00, 01, 10, 11: ${shown predictions}"
+    Err why -> putStrLn "failed: ${why}"
