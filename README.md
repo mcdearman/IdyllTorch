@@ -3,7 +3,7 @@
 PyTorch for [Idyll](https://github.com/idyll-org/Idyll): tensors, autograd,
 optimizers and the GPU, through a small C shim over libtorch.
 
-```idyll
+```idris
 use Torch as T
 use Std.Exn (toResult)
 
