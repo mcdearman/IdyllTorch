@@ -118,10 +118,7 @@ use Padding.*
 
 -- The open shim library, with its functions already looked up by name.
 @pub
-record Shim = {
-  library : Library,
-  functions : HashMap String Function
-  }
+record Shim = { library : Library, functions : HashMap String Function }
 
 -- The open shim, answered by `withLibrary`.
 @pub
@@ -330,8 +327,7 @@ unitCall name args = let u = ok (Ffi.callUnit (sym name) args) in check name
 withInts
    : {a : Type}
   -> List Int
-  -> (Ptr
-  -> Result String a ! {Process | e})
+  -> (Ptr -> Result String a ! {Process | e})
   -> Result String a ! {Process | e}
 withInts xs body =
   Ffi.withBuffer (8 * (L.length xs + 1)) (\(p : Ptr) ->
@@ -1215,8 +1211,7 @@ backwardWith gradient t = unitCall "mt_backward_with" (raw t :: raw gradient :: 
 -- The inputs of each of `segments` in turn, from `input`, and the last
 -- one's output: `segments` run in order.
 forwardAll
-   : List ((x : Tensor)
-  -> Tensor ! {Torch | e})
+   : List ((x : Tensor) -> Tensor ! {Torch | e})
   -> List Tensor
   -> Tensor
   -> List Tensor ! {Torch | e}
@@ -1233,10 +1228,8 @@ forwardAll (f :: rest) made x = forwardAll rest (x :: made) (f x)
 -- second time.
 @pub
 checkpointSequential
-   : List ((x : Tensor)
-  -> Tensor ! {Torch | e})
-  -> ((x : Tensor)
-  -> Tensor ! {Torch | e})
+   : List ((x : Tensor) -> Tensor ! {Torch | e})
+  -> ((x : Tensor) -> Tensor ! {Torch | e})
   -> Tensor
   -> Float ! {Torch | e}
 checkpointSequential segments lossOf input =
